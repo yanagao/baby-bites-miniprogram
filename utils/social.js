@@ -12,7 +12,7 @@ const coverLoader = require('./cover-loader');
 const {isValidBirthDate} = require('./baby-age');
 const {normalizeAgeGroups} = require('./recipe-ages');
 const {validPlanDate} = require('./meal-plans');
-const {normalizeMealPlan, normalizeDays, dayVersion} = require('./public-meal-plans');
+const {normalizeMealPlan, normalizeWeekMealPlan, normalizeDays, dayVersion, weekVersion, shiftDate} = require('./public-meal-plans');
 const MAX_PHOTO_BYTES = 2 * 1024 * 1024;
 const imports = new Map();
 const COOKSNAP_PHOTO_BYTES = 1024 * 1024;
@@ -29,8 +29,6 @@ const MAX_CACHE_BYTES = 2 * 1024 * 1024;
 const readCache = new Map();
 const readFlights = new Map();
 const shareRecipeFlights = new Map();
-// Record the version of the returned data, even if another write starts before
-// its caller resumes. The version stays off the server payload and view data.
 const mineResultVersions = new WeakMap();
 const MINE_MUTATIONS = new Set(['updateProfile', 'follow', 'publish', 'unpublish', 'shareMealPlan']);
 let cacheBytes = 0;
@@ -51,7 +49,6 @@ let ownerEpoch = 0;
 function invalidateReads(includeMine = false) {
   readVersion += 1;
   if (includeMine) mineReadVersion += 1;
-  // Private records and feedback do not change the profile or follow counters.
   for (const [key, entry] of readCache) {
     if (includeMine || entry.action !== 'mine') removeCached(key);
   }
@@ -192,8 +189,6 @@ async function request(action, data, owner) {
       ? '关注暂时未完成，请稍后重试。' : errors[code] || '操作暂未完成，请稍后重试。';
     fail(message, code);
   }
-  // Public artwork sources are presentation-only. Individual ready sources can
-  // render while other covers load; copying still reads only the author's photoURL.
   if (object(result.recipe) || Array.isArray(result.recipes)) {
     Promise.resolve().then(() => coverLoader.prepare()).catch(() => {});
     if (object(result.recipe)) result.recipe = withCover(result.recipe);
@@ -203,8 +198,6 @@ async function request(action, data, owner) {
 }
 async function readyIdentity(reuse = false) {
   requireEnabled();
-  // Existing account caches can withdraw a public recipe even if an unrelated
-  // private photo blocks snapshot upload. Identity still comes from WeChat.
   if (!store.getSyncInfo().owner) {
     const startEpoch = ownerEpoch;
     await cloudSync.syncNow();
@@ -280,7 +273,6 @@ function cacheResult(key, result, action) {
   cacheBytes += bytes;
 }
 function readCopy(result, action, version) {
-  // Each caller owns its view data; cover sources can become ready independently.
   const value = JSON.parse(JSON.stringify(result));
   if (object(value.recipe)) value.recipe = withCover(value.recipe);
   if (Array.isArray(value.recipes)) value.recipes = value.recipes.map(withCover);
@@ -305,8 +297,6 @@ async function read(action, data, options = {}, cacheable = true) {
   try { result = await work; }
   finally { if (readFlights.get(key) === work) readFlights.delete(key); }
   assertOwner(owner);
-  // A write or automatic publication completed while this read was in flight.
-  // Never let the older response repopulate the cache or overwrite the new view.
   if (version !== versionForRead(action)) return read(action, data, options, cacheable);
   if (cacheable) cacheResult(key, result, action);
   return readCopy(result, action, version);
@@ -449,6 +439,35 @@ async function getMealPlanShareLink(date) {
   if (store.getSyncInfo().dirty || dayVersion(store.getState(), date) !== version) fail('餐单已有更新，请重新分享。', 'SYNC_REQUIRED');
   return {...normalizeMealPlan(result, null, date), localVersion: version};
 }
+async function getWeekMealPlan(id, start, options = {}) {
+  checkProfileId(id);
+  if (!validPlanDate(start)) fail('餐单日期不正确，请重新打开。', 'INVALID_INPUT');
+  return normalizeWeekMealPlan(await read('weekMealPlan', {profileId: id, start}, options, false), id, start);
+}
+async function getWeekMealPlanShareLink(start) {
+  if (!validPlanDate(start)) fail('餐单日期不正确，请重新打开。', 'INVALID_INPUT');
+  const end = shiftDate(start, 6);
+  const owner = await ready();
+  const state = store.getState(), version = weekVersion(state, start);
+  if (!(state.mealPlans || []).some(plan => plan.date >= start && plan.date <= end)) fail('请先安排这一周的食谱。', 'INVALID_INPUT');
+  if (store.getSyncInfo().dirty) fail('食谱尚未同步，请稍后重试。', 'SYNC_REQUIRED');
+  const result = await mutate('shareWeekMealPlan', {start}, owner);
+  assertOwner(owner);
+  if (store.getSyncInfo().dirty || weekVersion(store.getState(), start) !== version) fail('食谱已有更新，请重新准备分享。', 'SYNC_REQUIRED');
+  return {...normalizeWeekMealPlan(result, null, start), localVersion: version};
+}
+async function getWeekShareCode(start, envVersion) {
+  if (!validPlanDate(start)) fail('餐单日期不正确，请重新打开。', 'INVALID_INPUT');
+  if (!['develop', 'trial', 'release'].includes(envVersion)) fail('暂时无法确认小程序版本，请重试。', 'INVALID_INPUT');
+  const owner = await ready();
+  const result = await mutate('weekShareCode', {start, envVersion}, owner);
+  assertOwner(owner);
+  if (!object(result) || typeof result.codeURL !== 'string' || !/^https:\/\//.test(result.codeURL) ||
+    typeof result.profileId !== 'string' || !/^[a-f0-9]{32}$/.test(result.profileId)) {
+    fail('小程序码暂时无法读取，请稍后重试。', 'SHARE_CODE_FAILED');
+  }
+  return result;
+}
 function getRecipe(id) { checkRecipeId(id); return read('recipe', {recipeId: id}, {}, false); }
 async function getRecipeShareLink(sourceRecipeId) {
   requireEnabled();
@@ -458,8 +477,6 @@ async function getRecipeShareLink(sourceRecipeId) {
   const local = store.getRecipe(sourceRecipeId);
   if (!local) fail('这道菜谱已被移除，请返回后重新打开。', 'RECIPE_NOT_FOUND');
   if (isBuiltInRecipe(local)) fail(errors.BUILTIN_RECIPE, 'BUILTIN_RECIPE');
-  // Public IDs are stable across content edits. Reading the existing card must
-  // not upload private changes or wait for automatic publication to catch up.
   const id = local.source ? local.source.recipeId : publicRecipeId(
     info.scope && info.scope.kind === 'family' ? local.createdBy : info.owner, local.id);
   if (!publicId(id)) fail('暂时无法读取这道菜谱的分享链接，请稍后重试。', 'PUBLICATION_PENDING');
@@ -472,8 +489,6 @@ async function getRecipeShareLink(sourceRecipeId) {
     }
   };
   check();
-  // A private sync or publication update must not restart a card read. Coalesce
-  // only the same account/scope epoch and public identity, without readVersion.
   const key = owner.epoch + ':' + id;
   let work = shareRecipeFlights.get(key);
   if (!work) {
@@ -489,7 +504,6 @@ async function getRecipeShareLink(sourceRecipeId) {
     (recipe.photoURL && (typeof recipe.photoURL !== 'string' || recipe.photoURL.length > 8000 || !/^https:\/\//.test(recipe.photoURL)))) {
     fail('菜谱分享信息暂时无法读取，请重试。', 'INVALID_RECIPE');
   }
-  // The share card needs only server-verified public fields, never local notes.
   return {recipe: {id, name: recipe.name, photoURL: recipe.photoURL || ''}};
 }
 async function shareReady(sourceRecipeId) {
@@ -644,8 +658,6 @@ function addToCookbook(id) {
   return work;
 }
 
-// A receipt is only an intent to report a completed local save. The server
-// verifies the committed snapshot before it creates the unique author event.
 function saveReceipts(owner) {
   if (saveReceiptMemory.has(owner)) return saveReceiptMemory.get(owner);
   let stored;
@@ -659,8 +671,6 @@ function saveReceipts(owner) {
 function writeSaveReceipts(owner, receipts) {
   saveReceiptMemory.set(owner, receipts);
   try { wx.setStorageSync(SAVE_RECEIPT_PREFIX + owner, receipts); } catch (_) {
-    // Quota errors must not turn a successfully saved recipe into a failed save.
-    // The in-memory queue still retries while this app session remains open.
   }
 }
 function queueSaveReceipt(owner, recipeId, localRecipeId) {
@@ -681,7 +691,6 @@ function flushSaveReceipts(syncFirst) {
     assertOwner(owner);
     const session = syncFirst ? await ready() : await readyIdentity(true);
     assertOwner(owner);
-    // Bounded work prevents an old imported library delaying foreground work.
     for (const item of saveReceipts(receiptKey).slice(0, 20)) {
       assertOwner(owner);
       const local = store.getRecipe(item.localRecipeId);
@@ -691,8 +700,6 @@ function flushSaveReceipts(syncFirst) {
           if (!result || typeof result.recorded !== 'boolean') return;
           invalidateReads();
         } catch (error) {
-          // Removed originals and self-saves can never become an author receipt.
-          // A temporary sync/network failure retains the queue for another run.
           if (!['NOT_FOUND', 'RECIPE_NOT_FOUND', 'NOT_PUBLIC', 'SELF_FEEDBACK'].includes(error.code)) throw error;
         }
       }
@@ -804,7 +811,6 @@ function addCooksnap(id, input) {
   if (existing && existing.fingerprint !== fingerprint) fail('这次跟做内容已变化，请重新确认后发布。', 'CONFLICT');
   if (cooksnapFlights.has(key)) return cooksnapFlights.get(key);
   const upload = existing || {fingerprint, fileID: ''};
-  // Limit retry metadata retained during a long-lived mini program session.
   if (!existing && cooksnapUploads.size >= MAX_CACHE_ENTRIES) {
     for (const oldKey of cooksnapUploads.keys()) {
       if (!cooksnapFlights.has(oldKey)) { cooksnapUploads.delete(oldKey); break; }
@@ -819,8 +825,6 @@ function addCooksnap(id, input) {
     const result = await mutate('addCooksnap', {recipeId: id, requestId: input.requestId, photoFileID: upload.fileID, text: input.text.trim()}, owner);
     const cooksnap = normalizeCooksnap(result && result.cooksnap);
     if (cooksnap.recipeId !== id || !cooksnap.isSelf) invalidFeedback();
-    // Keep the original upload for safe retries after a lost response. Never
-    // remove a cloud file when the server's commit outcome may be unknown.
     return {cooksnap};
   }).finally(() => { if (cooksnapFlights.get(key) === work) cooksnapFlights.delete(key); });
   cooksnapFlights.set(key, work);
@@ -833,6 +837,6 @@ async function deleteCooksnap(id) {
   return {deleted: true};
 }
 
-module.exports = {getMine, getMineReadVersion, getFamilyRecipeLink, getRecipeShareLink, saveProfile, getProfile, getProfileSummary, getProfileMealPlans, getMealPlan, getMealPlanShareLink, getReadVersion, getRecipe, previewPublication, publishRecipe, unpublishRecipe,
+module.exports = {getMine, getMineReadVersion, getFamilyRecipeLink, getRecipeShareLink, saveProfile, getProfile, getProfileSummary, getProfileMealPlans, getMealPlan, getMealPlanShareLink, getWeekMealPlan, getWeekMealPlanShareLink, getWeekShareCode, getReadVersion, getRecipe, previewPublication, publishRecipe, unpublishRecipe,
   setFollowing, getFollowing, getFollowers, getFeed, getDiscover, getShareCode, addToCookbook, findImportedRecipe,
   getRecipeFeedback, getFeedbackInbox, addCooksnap, deleteCooksnap};

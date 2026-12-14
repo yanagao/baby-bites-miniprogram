@@ -1,7 +1,7 @@
-<t-navbar z-index="100" title="{{editing ? '编辑菜谱' : '添加菜谱'}}" placeholder left-arrow delta="{{0}}" bind:go-back="cancel" />
+<t-navbar z-index="100" title="{{editing ? '编辑菜谱' : (sourceCustomDish ? '补充菜谱' : '添加菜谱')}}" placeholder left-arrow delta="{{0}}" bind:go-back="cancel" />
 <block wx:if="{{!missingRecipe}}">
   <view class="editor-page">
-  <view class="editor-sharing-note">{{builtIn ? '内置菜谱保留在你的食谱中，不会出现在推荐里。' : sourceRecipe ? '这是收进食谱的他人菜谱，修改保留在你的食谱中，分享会发送原作者的做法。' : '创建的菜谱同步后会自动展示给其他家长，修改也会自动更新。小心得、宝宝资料和用餐记录不会展示。'}}</view>
+  <view class="editor-sharing-note">{{builtIn ? '内置菜谱保留在你的食谱中，不会出现在推荐里。' : sourceRecipe ? '这是收进食谱的他人菜谱，修改保留在你的食谱中，分享会发送原作者的做法。' : sourceCustomDish ? '保存后会自动关联到餐单中的「' + sourceCustomDish + '」，方便查看做法和记录用餐。' : '创建的菜谱同步后会自动展示给其他家长，修改也会自动更新。小心得、宝宝资料和用餐记录不会展示。'}}</view>
   <t-cell-group class="editor-group" title="基本信息">
     <t-input label="菜谱名称" align="right" placeholder="例如：南瓜小米粥" value="{{form.name}}" maxlength="60" disabled="{{saving || savedComplete}}" status="{{nameError ? 'error' : 'default'}}" tips="{{nameError}}" data-field="name" bind:change="input" />
     <t-cell title="菜谱分类" note="{{categories[categoryIndex]}}" arrow hover="{{!saving && !savedComplete}}" data-field="categoryIndex" bind:click="openPicker" />

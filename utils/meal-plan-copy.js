@@ -2,7 +2,7 @@
 
 const store = require('./store');
 const social = require('./social');
-const {MEALS, validPlanDate, planId} = require('./meal-plans');
+const {MEALS, MAX_DISHES_PER_MEAL, validPlanDate, planId, normalizeCustomDishes, planRecipeIds, planCustomDishes} = require('./meal-plans');
 const {getBuiltInRecipe} = require('./recipe-origin');
 const {normalizeMealPlan} = require('./public-meal-plans');
 const {today} = require('./selectors');
@@ -25,25 +25,43 @@ function validateTarget(date, mode) {
   if (!validPlanDate(date) || date < today()) fail('请选择今天或之后的日期。');
   if (mode !== 'keep' && mode !== 'replace') fail('请选择保留或替换已有安排。');
 }
+function normalizeSourceRecipe(item) {
+  if (item === null) return null;
+  if (!object(item) || !['public', 'builtin'].includes(item.kind) ||
+    (item.kind === 'public' ? !id64(item.id) : !getBuiltInRecipe(item.id)) ||
+    !text(item.name, 60) || !text(item.texture, 40) || !Number.isFinite(item.minutes) || item.minutes < 1 || item.minutes > 480 ||
+    item.imageKey != null && (typeof item.imageKey !== 'string' || item.imageKey.length > 100) ||
+    item.photoURL != null && (typeof item.photoURL !== 'string' || item.photoURL.length > 8000 ||
+      item.photoURL !== '' && !/^https:\/\/[^\s]+$/.test(item.photoURL))) fail('菜谱信息已失效，请重新打开餐单。');
+  return {id: item.id, kind: item.kind, name: item.name, minutes: item.minutes,
+    texture: item.texture, imageKey: item.imageKey || ''};
+}
 function normalizeRows(value) {
   if (!Array.isArray(value) || value.length !== MEALS.length) fail('餐单信息不完整，请重新打开。');
   const rows = new Map();
   for (const row of value) {
     if (!object(row) || !MEALS.some(meal => meal.value === row.meal) || rows.has(row.meal) ||
       typeof row.planned !== 'boolean' || row.recipe === undefined || !row.planned && row.recipe !== null) fail('餐单信息不完整，请重新打开。');
-    let recipe = null;
-    if (row.recipe !== null) {
-      const item = row.recipe;
-      if (!object(item) || !['public', 'builtin'].includes(item.kind) ||
-        (item.kind === 'public' ? !id64(item.id) : !getBuiltInRecipe(item.id)) ||
-        !text(item.name, 60) || !text(item.texture, 40) || !Number.isFinite(item.minutes) || item.minutes < 1 || item.minutes > 480 ||
-        item.imageKey != null && (typeof item.imageKey !== 'string' || item.imageKey.length > 100) ||
-        item.photoURL != null && (typeof item.photoURL !== 'string' || item.photoURL.length > 8000 ||
-          item.photoURL !== '' && !/^https:\/\/[^\s]+$/.test(item.photoURL))) fail('菜谱信息已失效，请重新打开餐单。');
-      recipe = {id: item.id, kind: item.kind, name: item.name, minutes: item.minutes,
-        texture: item.texture, imageKey: item.imageKey || ''};
+    const customDishes = row.customDishes === undefined ? [] : normalizeCustomDishes(row.customDishes);
+    if (!customDishes || (!row.planned && customDishes.length) || (row.customDishes !== undefined && !customDishes.length)) {
+      fail('餐单信息不完整，请重新打开。');
     }
-    rows.set(row.meal, {meal: row.meal, planned: row.planned, recipe});
+    let recipes;
+    if (row.recipes !== undefined) {
+      if (!Array.isArray(row.recipes) || row.recipes.length > MAX_DISHES_PER_MEAL ||
+        !row.planned && row.recipes.length || row.planned && !row.recipes.length && !customDishes.length) fail('餐单信息不完整，请重新打开。');
+      recipes = row.recipes.map(normalizeSourceRecipe);
+      const first = recipes[0] || null, primary = normalizeSourceRecipe(row.recipe);
+      if ((first === null) !== (primary === null) || first && (first.id !== primary.id || first.kind !== primary.kind)) {
+        fail('餐单信息不完整，请重新打开。');
+      }
+    } else {
+      const recipe = normalizeSourceRecipe(row.recipe);
+      recipes = row.planned ? (recipe || !customDishes.length ? [recipe] : []) : [];
+    }
+    if (recipes.length + customDishes.length > MAX_DISHES_PER_MEAL) fail('餐单信息不完整，请重新打开。');
+    rows.set(row.meal, {meal: row.meal, planned: row.planned, recipe: recipes[0] || null, recipes,
+      ...(customDishes.length ? {customDishes} : {})});
   }
   return MEALS.map(({value: meal, label}) => ({...rows.get(meal), label}));
 }
@@ -52,14 +70,22 @@ function currentPlans(state, date) {
 }
 function planVersion(plans) {
   return JSON.stringify(plans.slice().sort((a, b) => a.id.localeCompare(b.id)).map(plan =>
-    [plan.id, plan.date, plan.meal, plan.recipeId, plan.createdAt, plan.updatedAt]));
+    [plan.id, plan.date, plan.meal, planRecipeIds(plan), planCustomDishes(plan), plan.createdAt, plan.updatedAt]));
 }
 function validateExpected(expected, date) {
   if (!Array.isArray(expected) || expected.length > 3) fail('餐单确认信息不完整，请重新选择日期。');
   const ids = new Set();
   for (const plan of expected) {
+    const custom = object(plan) && plan.customDishes !== undefined ? normalizeCustomDishes(plan.customDishes) : [];
+    const validCookbook = object(plan) && (plan.recipeId === ''
+      ? plan.recipeIds === undefined && custom && custom.length > 0
+      : text(plan.recipeId, 100) && (plan.recipeIds === undefined || (Array.isArray(plan.recipeIds) && plan.recipeIds.length > 0 &&
+        plan.recipeIds.length <= MAX_DISHES_PER_MEAL && plan.recipeIds[0] === plan.recipeId &&
+        new Set(plan.recipeIds).size === plan.recipeIds.length && plan.recipeIds.every(id => text(id, 100)))));
+    const total = (object(plan) ? planRecipeIds(plan).length : 0) + (custom ? custom.length : 0);
     if (!object(plan) || plan.date !== date || plan.id !== planId(date, plan.meal) || !plan.id || ids.has(plan.id) ||
-      !text(plan.recipeId, 100) || ![plan.createdAt, plan.updatedAt].every(value => Number.isSafeInteger(value) && value >= 0)) {
+      !custom || (plan.customDishes !== undefined && !custom.length) || !validCookbook || !total || total > MAX_DISHES_PER_MEAL ||
+      ![plan.createdAt, plan.updatedAt].every(value => Number.isSafeInteger(value) && value >= 0)) {
       fail('餐单确认信息不完整，请重新选择日期。');
     }
     ids.add(plan.id);
@@ -74,14 +100,24 @@ function buildPreview(meals, targetDate, mode, state) {
   const expected = currentPlans(state, targetDate);
   const plans = new Map(expected.map(plan => [plan.meal, plan]));
   const rows = meals.map(source => {
-    const previous = plans.get(source.meal), existing = previous && state.recipes.find(recipe => recipe.id === previous.recipeId);
+    const previous = plans.get(source.meal);
+    const existingIds = previous ? planRecipeIds(previous) : [];
+    const existingCustom = previous ? planCustomDishes(previous) : [];
+    const existingNames = existingIds.map(id => state.recipes.find(recipe => recipe.id === id)).filter(Boolean).map(item => item.name)
+      .concat(existingCustom);
+    const available = source.recipes.filter(Boolean);
+    const sourceCustom = source.customDishes || [];
+    const hasContent = available.length > 0 || sourceCustom.length > 0;
     const locked = state.logs.some(log => log.date === targetDate && log.meal === source.meal);
-    const same = previous && sameRecipe(existing, source.recipe);
-    const conflict = !!previous && !!source.recipe && !same;
-    const action = !source.planned ? 'empty' : !source.recipe ? 'unavailable' : locked ? 'locked' : same ? 'same' :
+    const same = !!previous && hasContent &&
+      sourceCustom.length === existingCustom.length && sourceCustom.every((c, idx) => c === existingCustom[idx]) &&
+      available.length === existingIds.length &&
+      available.every((item, index) => sameRecipe(state.recipes.find(recipe => recipe.id === existingIds[index]), item));
+    const conflict = !!previous && hasContent && !same;
+    const action = !source.planned ? 'empty' : !hasContent ? 'unavailable' : locked ? 'locked' : same ? 'same' :
       previous ? mode === 'replace' ? 'replace' : 'keep' : 'add';
-    return {meal: source.meal, label: source.label, name: source.recipe ? source.recipe.name : '',
-      existingName: existing ? existing.name : '', conflict, locked, action};
+    return {meal: source.meal, label: source.label, name: available.map(item => item.name).concat(sourceCustom).join('、'),
+      existingName: existingNames.join('、'), conflict, locked, action};
   });
   return {rows, expected: copy(expected), saveCount: rows.filter(row => ['add', 'replace'].includes(row.action)).length,
     conflictCount: rows.filter(row => row.conflict).length,
@@ -137,8 +173,13 @@ async function save(input) {
     check();
     const day = normalizeMealPlan(response, profileId, sourceDate);
     const entries = new Map(day.meals.map(row => [row.meal, row]));
-    const current = normalizeRows(MEALS.map(({value: meal, label}) => ({meal, label,
-      planned: entries.has(meal), recipe: entries.has(meal) ? entries.get(meal).recipe : null})));
+    const current = normalizeRows(MEALS.map(({value: meal, label}) => {
+      const entry = entries.get(meal);
+      if (!entry) return {meal, label, planned: false, recipe: null};
+      return {meal, label, planned: true, recipe: entry.recipe,
+        ...(Array.isArray(entry.recipes) ? {recipes: entry.recipes} : {}),
+        ...(Array.isArray(entry.customDishes) ? {customDishes: entry.customDishes} : {})};
+    }));
     if (JSON.stringify(current) !== sourceVersion) fail('原餐单已有变化，请刷新后重新选择。', 'SOURCE_CHANGED');
   }
   try {
@@ -147,12 +188,14 @@ async function save(input) {
     const recipes = new Map();
     for (const row of selected.rows) {
       if (!['add', 'replace'].includes(row.action)) continue;
-      const recipe = meals.find(item => item.meal === row.meal).recipe, key = recipe.kind + ':' + recipe.id;
-      recipes.set(key, recipe);
+      for (const recipe of meals.find(item => item.meal === row.meal).recipes) {
+        if (!recipe) continue;
+        recipes.set(recipe.kind + ':' + recipe.id, recipe);
+      }
     }
-    // A day has at most three different recipes. Start their reads/downloads
-    // together so they share the initial sync instead of syncing after each
-    // import. Settle every task before returning an error or allowing a retry.
+    // Start reads/downloads together so they share the initial sync instead of
+    // syncing after each import. Settle every task before returning an error or
+    // allowing a retry.
     const results = await Promise.all([...recipes].map(async ([key, recipe]) => {
       check(); checkTarget();
       let result;
@@ -174,10 +217,18 @@ async function save(input) {
     const latest = buildPreview(meals, targetDate, mode, store.getState()), entries = [];
     for (const row of latest.rows) {
       if (!['add', 'replace'].includes(row.action)) continue;
-      const recipe = meals.find(item => item.meal === row.meal).recipe;
-      const recipeId = localIds.get(recipe.kind + ':' + recipe.id);
-      if (!recipeId || !sameRecipe(store.getRecipe(recipeId), recipe)) fail('菜谱已有变化，请重新确认餐单。', 'IMPORT_FAILED');
-      entries.push({date: targetDate, meal: row.meal, recipeId});
+      const mealItem = meals.find(item => item.meal === row.meal);
+      const sourceRecipes = mealItem.recipes.filter(Boolean);
+      const customDishes = mealItem.customDishes || [];
+      const dishIds = [];
+      for (const recipe of sourceRecipes) {
+        const recipeId = localIds.get(recipe.kind + ':' + recipe.id);
+        if (!recipeId || !sameRecipe(store.getRecipe(recipeId), recipe)) fail('菜谱已有变化，请重新确认餐单。', 'IMPORT_FAILED');
+        if (!dishIds.includes(recipeId)) dishIds.push(recipeId);
+      }
+      entries.push({date: targetDate, meal: row.meal, recipeId: dishIds[0] || '',
+        ...(dishIds.length > 1 ? {recipeIds: dishIds} : {}),
+        ...(customDishes.length ? {customDishes: customDishes.slice()} : {})});
     }
     check(); checkTarget();
     // Imports may remain after an error, but the day's arrangements are one

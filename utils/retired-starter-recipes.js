@@ -1,5 +1,6 @@
 'use strict';
 
+const {planRecipeIds} = require('./meal-plans');
 const starterRecipes = new Map(require('../data/recipes').map(recipe => [recipe.id, recipe]));
 const contentFields = ['name', 'category', 'minutes', 'texture'];
 
@@ -22,7 +23,7 @@ function isUnusedStarter(recipe, referenced) {
 // edits, meal plans or history when snapshots merge.
 function removeUnusedStarterRecipes(data) {
   const referenced = new Set(data.logs.map(log => log.recipeId));
-  (data.mealPlans || []).forEach(plan => referenced.add(plan.recipeId));
+  (data.mealPlans || []).forEach(plan => planRecipeIds(plan).forEach(id => referenced.add(id)));
   const recipes = data.recipes.filter(recipe => !isUnusedStarter(recipe, referenced));
   return recipes.length === data.recipes.length ? data : {...data, recipes};
 }

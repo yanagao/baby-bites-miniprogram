@@ -123,10 +123,33 @@ function validateSnapshot(content, {env, owner, now = Date.now(), photoAllowed, 
   });
   const planIds = new Set();
   for (const plan of data.mealPlans || []) {
-    if (!keys(plan, ['id', 'date', 'meal', 'recipeId', 'createdAt', 'updatedAt']) ||
+    if (!keys(plan, ['id', 'date', 'meal', 'recipeId', 'recipeIds', 'customDishes', 'createdAt', 'updatedAt']) ||
       !validDate(plan.date, now, true) || !MEALS.includes(plan.meal) ||
-      plan.id !== `meal-${plan.date}-${plan.meal}` || planIds.has(plan.id) || !recipeIds.has(plan.recipeId) ||
+      plan.id !== `meal-${plan.date}-${plan.meal}` || planIds.has(plan.id) || typeof plan.recipeId !== 'string' ||
       !timestamp(plan.createdAt) || !timestamp(plan.updatedAt)) reject('餐单需要有效的日期、餐次和菜谱。');
+    let customCount = 0;
+    if (plan.customDishes !== undefined) {
+      if (!Array.isArray(plan.customDishes) || !plan.customDishes.length || plan.customDishes.length > 6 ||
+        !plan.customDishes.every(item => nonempty(item, 40) && !/\u007f/.test(item) && item === item.trim()) ||
+        new Set(plan.customDishes).size !== plan.customDishes.length) reject('餐单需要有效的日期、餐次和菜谱。');
+      customCount = plan.customDishes.length;
+    }
+    let cookbookCount = 0;
+    if (plan.recipeId === '') {
+      if (plan.recipeIds !== undefined || !customCount) reject('餐单需要有效的日期、餐次和菜谱。');
+    } else {
+      if (!recipeIds.has(plan.recipeId)) reject('餐单需要有效的日期、餐次和菜谱。');
+      if (plan.recipeIds !== undefined) {
+        if (!Array.isArray(plan.recipeIds) || !plan.recipeIds.length || plan.recipeIds.length > 6 ||
+          plan.recipeIds[0] !== plan.recipeId || new Set(plan.recipeIds).size !== plan.recipeIds.length ||
+          !plan.recipeIds.every(id => recipeIds.has(id))) reject('餐单需要有效的日期、餐次和菜谱。');
+        cookbookCount = plan.recipeIds.length;
+        if (cookbookCount === 1) delete plan.recipeIds;
+      } else {
+        cookbookCount = 1;
+      }
+    }
+    if (!cookbookCount && !customCount || cookbookCount + customCount > 6) reject('餐单需要有效的日期、餐次和菜谱。');
     planIds.add(plan.id);
   }
   const logIds = new Set();

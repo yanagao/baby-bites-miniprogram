@@ -9,15 +9,13 @@ const {isBuiltInRecipe, getBuiltInRecipe} = require('./recipe-origin');
 const recipeIdentity = require('./recipe-identity');
 const {mergeSnapshots, mergeAllergies} = require('./sync-merge');
 const {isValidBirthDate} = require('./baby-age');
-const {validMeal, validPlanDate, validPlanId, planId} = require('./meal-plans');
+const {MAX_DISHES_PER_MEAL, validMeal, validPlanDate, validPlanId, planId, validCustomDishName, normalizeCustomDishes, planRecipeIds, planCustomDishes, sameRecipeIds, dishCompletionLogId} = require('./meal-plans');
 const STORAGE_KEY = 'baby-bites-v1';
 const ACTIVE_OWNER_KEY = 'baby-bites-active-owner';
 const ACCOUNT_PREFIX = 'baby-bites-account-';
 const ACTIVE_SCOPE_KEY = 'baby-bites-active-scope';
 const FAMILY_PREFIX = 'baby-bites-family-cache-';
 const ALLERGY_FILTER_PREFIX = 'baby-bites-allergy-filter-v1:';
-// Bump when snapshot parsing gains fields older clients discarded. Keep this
-// beside the data in __sync: older writers drop unknown metadata on persistence.
 const SNAPSHOT_SCHEMA_VERSION = 4;
 const validOwner = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 let owner = null;
@@ -73,7 +71,6 @@ function validPhoto(photo) {
     return /^cloud:\/\/[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._~!$&'()+,;=:@%/-]+$/.test(photo) &&
       !photo.split('/').some(part => part === '.' || part === '..') && !/%(?:2e|2f|5c)/i.test(photo);
   }
-  // wx.saveFile / USER_DATA_PATH paths on devices and the developer tool.
   return /^wxfile:\/\/(?:usr(?:\/|$)|store(?:_|\/))/.test(photo) ||
     /^https?:\/\/(?:usr|store)(?:\/|_)/.test(photo) || /^\/usr\//.test(photo);
 }
@@ -138,12 +135,39 @@ function validateData(data) {
   const mealIds = new Set();
   const mealPlans = hasMealPlans ? data.mealPlans.map(plan => {
     if (!isObject(plan) || !validPlanDate(plan.date) || !validMeal(plan.meal) || plan.id !== planId(plan.date, plan.meal) ||
-      mealIds.has(plan.id) || !recipeIds.has(plan.recipeId) ||
+      mealIds.has(plan.id) || typeof plan.recipeId !== 'string' ||
       ![plan.createdAt, plan.updatedAt].every(value => value == null || Number.isSafeInteger(value) && value >= 0)) {
       fail('餐单信息不完整：请检查日期、餐次和对应菜谱。');
     }
+    const customDishes = plan.customDishes === undefined ? [] : normalizeCustomDishes(plan.customDishes);
+    if (!customDishes || plan.customDishes !== undefined && !customDishes.length) {
+      fail('餐单信息不完整：请检查日期、餐次和对应菜谱。');
+    }
+    let normalizedIds = [];
+    if (plan.recipeId === '') {
+      if (plan.recipeIds !== undefined || !customDishes.length) {
+        fail('餐单信息不完整：请检查日期、餐次和对应菜谱。');
+      }
+    } else {
+      if (!recipeIds.has(plan.recipeId)) fail('餐单信息不完整：请检查日期、餐次和对应菜谱。');
+      if (plan.recipeIds !== undefined) {
+        if (!Array.isArray(plan.recipeIds) || !plan.recipeIds.length || plan.recipeIds.length > MAX_DISHES_PER_MEAL ||
+          plan.recipeIds[0] !== plan.recipeId || new Set(plan.recipeIds).size !== plan.recipeIds.length ||
+          !plan.recipeIds.every(id => recipeIds.has(id))) {
+          fail('餐单信息不完整：请检查日期、餐次和对应菜谱。');
+        }
+        normalizedIds = plan.recipeIds.slice();
+      } else {
+        normalizedIds = [plan.recipeId];
+      }
+    }
+    if (!normalizedIds.length && !customDishes.length || normalizedIds.length + customDishes.length > MAX_DISHES_PER_MEAL) {
+      fail('餐单信息不完整：请检查日期、餐次和对应菜谱。');
+    }
     mealIds.add(plan.id);
-    return {id: plan.id, date: plan.date, meal: plan.meal, recipeId: plan.recipeId,
+    return {id: plan.id, date: plan.date, meal: plan.meal, recipeId: normalizedIds[0] || '',
+      ...(normalizedIds.length > 1 ? {recipeIds: normalizedIds} : {}),
+      ...(customDishes.length ? {customDishes} : {}),
       createdAt: plan.createdAt || 0, updatedAt: plan.updatedAt || 0};
   }) : undefined;
   const logIds = new Set();
@@ -221,8 +245,6 @@ function readAccount(value) {
 function retireStarterCache(data, metadata) {
   const cleaned = removeUnusedStarterRecipes(data);
   if (cleaned === data) return {data, sync: metadata};
-  // This is catalog retirement, not a user deletion. Do not add tombstones:
-  // another device may have since edited or used the same recipe.
   return {data: cleaned, sync: {...metadata, snapshotSchemaVersion: 0,
     sequence: metadata.sequence + 1, dirty: metadata.dirty || metadata.hasLocalData}};
 }
@@ -261,8 +283,6 @@ function init() {
         legacyClaim = saved.__syncMigratedTo;
         fail('账号指针丢失，请连接网络重新确认微信账号。');
       }
-      // If a prior multi-key migration was interrupted, do not treat the local
-      // examples as a new account's upload. bindAccount can recover its cache.
       if (typeof wx.getStorageInfoSync === 'function') {
         const info = wx.getStorageInfoSync();
         if (info && Array.isArray(info.keys) && info.keys.some(key => key.indexOf(ACCOUNT_PREFIX) === 0 || key.indexOf(FAMILY_PREFIX) === 0)) {
@@ -291,8 +311,6 @@ function findPublicRecipe(publicId) {
   init();
   if (typeof publicId !== 'string' || !/^[a-f0-9]{64}$/.test(publicId)) return null;
   const info = getSyncInfo(), matches = recipe => recipeIdentity.matchesPublicRecipe(recipe, publicId, info);
-  // Prefer the original in this personal/family cookbook; older saved copies
-  // remain untouched, including their edits, records and existing plans.
   const recipe = state.recipes.find(item => !item.source && matches(item)) || state.recipes.find(item => item.source && matches(item));
   return recipe ? clone(recipe) : null;
 }
@@ -316,8 +334,6 @@ function pendingFamilyPhotoIds(afterSequence = 0) {
   return new Set((sync.photoEdits || []).filter(edit => edit.sequence > afterSequence).map(edit => edit.id));
 }
 
-// Recommendation preferences belong to this device and this exact membership,
-// never to the shared baby snapshot or a portable backup.
 function allergyFilterKey() { return ALLERGY_FILTER_PREFIX + (getScopeKey() || 'guest'); }
 function getAllergyFilterEnabled() {
   init();
@@ -346,8 +362,6 @@ function bindAccount(nextOwner) {
   try {
     const saved = readValue(ACCOUNT_PREFIX + nextOwner);
     target = saved == null ? null : readAccount(saved);
-    // An existing account with no pending legacy migration does not depend on
-    // unrelated legacy data being readable.
     if (!target || target.sync.migratedLegacy) legacy = readValue(STORAGE_KEY);
     const claim = legacy && legacy.__syncMigratedTo;
     if (!target && readBlocked && !owner && !claim) fail(warning);
@@ -367,8 +381,6 @@ function bindAccount(nextOwner) {
       target = {data: freshState(), sync: freshSync()};
     }
     target = retireStarterCache(target.data, target.sync);
-    // Data first, migration claim second, active pointer last. Memory changes
-    // only after all writes succeed; a retry can recover a partial migration.
     wx.setStorageSync(ACCOUNT_PREFIX + nextOwner, storageValue(target.data, target.sync, nextOwner));
     if (shouldClaim) pendingMigrationOwner = nextOwner;
     if (shouldClaim) wx.setStorageSync(STORAGE_KEY, Object.assign({}, legacy, {__syncMigratedTo: nextOwner}));
@@ -426,7 +438,6 @@ function commit(mutator, recover) {
     const edits = new Map((sync.photoEdits || []).map(edit => [edit.id, edit.sequence]));
     nextSync.photoEdits = [];
     for (const recipe of validated.recipes) {
-      // Saving an unrelated field must not claim an empty or cached photo.
       const changed = recipe.photo !== (previous.get(recipe.id) || '');
       const sequence = changed ? nextSync.sequence : edits.get(recipe.id);
       if (sequence) nextSync.photoEdits.push({id: recipe.id, sequence});
@@ -482,13 +493,18 @@ function applySyncedSnapshot(snapshot, options) {
   return true;
 }
 
-function saveRecipe(input, initialRating) {
+function saveRecipe(input, initialRating, options) {
   init();
   if (!isObject(input)) fail('请填写菜谱信息。');
+  if (options !== undefined && !isObject(options)) fail('请填写菜谱信息。');
   const existing = input.id ? state.recipes.find(recipe => recipe.id === input.id) : null;
   if (input.id && !existing) fail('这道菜谱已被移除，请返回菜谱列表后重试。');
   const rating = initialRating == null ? 0 : Number(initialRating);
   if (![0, 1, 2, 3].includes(rating)) fail('请选择有效的喜好程度。');
+  const linkedCustom = !existing && options && options.linkCustomDish !== undefined
+    ? (validCustomDishName(options.linkCustomDish) ? options.linkCustomDish.trim() : null)
+    : '';
+  if (linkedCustom === null) fail('关联的餐单菜名格式不正确。');
   const recipeId = existing ? existing.id : makeId('recipe');
   const recipe = Object.assign({}, existing || {}, input, {
     id: recipeId, name: typeof input.name === 'string' ? input.name.trim() : input.name,
@@ -510,6 +526,26 @@ function saveRecipe(input, initialRating) {
     else next.recipes.unshift(recipe);
     if (!existing && rating) next.logs.push({id: makeId('log'), recipeId, rating,
       date: selectors.today(), portion: '', note: '', createdAt: Date.now()});
+    if (!existing && Array.isArray(next.mealPlans) && next.mealPlans.length) {
+      const targets = new Set([recipe.name, linkedCustom].filter(Boolean));
+      next.mealPlans = next.mealPlans.map(plan => {
+        const custom = planCustomDishes(plan);
+        if (!custom.some(name => targets.has(name))) return plan;
+        const nextCustom = custom.filter(name => !targets.has(name));
+        const currentIds = planRecipeIds(plan);
+        const nextIds = currentIds.includes(recipeId) ? currentIds : currentIds.concat(recipeId);
+        return {
+          id: plan.id,
+          date: plan.date,
+          meal: plan.meal,
+          recipeId: nextIds[0],
+          ...(nextIds.length > 1 ? {recipeIds: nextIds} : {}),
+          ...(nextCustom.length ? {customDishes: nextCustom} : {}),
+          createdAt: plan.createdAt || 0,
+          updatedAt: timestamp(plan.updatedAt || plan.createdAt || 0)
+        };
+      });
+    }
   });
   return recipeId;
 }
@@ -519,7 +555,21 @@ function deleteRecipe(recipeId) {
   commit(next => {
     next.recipes = next.recipes.filter(recipe => recipe.id !== recipeId);
     next.logs = next.logs.filter(log => log.recipeId !== recipeId);
-    if (next.mealPlans) next.mealPlans = next.mealPlans.filter(plan => plan.recipeId !== recipeId);
+    if (next.mealPlans) {
+      next.mealPlans = next.mealPlans.reduce((list, plan) => {
+        const currentIds = planRecipeIds(plan);
+        const remaining = currentIds.filter(id => id !== recipeId);
+        const custom = planCustomDishes(plan);
+        if (!remaining.length && !custom.length) return list;
+        if (remaining.length === currentIds.length) { list.push(plan); return list; }
+        const updated = {id: plan.id, date: plan.date, meal: plan.meal, recipeId: remaining[0] || '',
+          ...(remaining.length > 1 ? {recipeIds: remaining} : {}),
+          ...(custom.length ? {customDishes: custom} : {}),
+          createdAt: plan.createdAt || 0, updatedAt: timestamp(plan.updatedAt || plan.createdAt || 0)};
+        list.push(updated);
+        return list;
+      }, []);
+    }
   });
   return true;
 }
@@ -540,8 +590,6 @@ function addPublicRecipe(input, expectedOwner) {
     source: {profileId: input.profileId, recipeId: input.id, authorName: input.authorName},
     note: '', favorite: false, isExample: false, createdAt: now, updatedAt: now
   };
-  // The stable ID prevents a repeated tap (or another device) from creating a
-  // second copy. A deliberate re-add advances beyond a known deletion.
   commit(next => { next.recipes.unshift(recipe); });
   return {recipeId, added: true};
 }
@@ -551,8 +599,6 @@ function addBuiltInRecipe(id, expectedOwner) {
   if (!validOwner(expectedOwner) || owner !== expectedOwner) fail('微信账号已切换，请重新打开这道菜谱。');
   const original = getBuiltInRecipe(id);
   if (!original) fail('这道内置菜谱已不存在，请重新选择。');
-  // Explicitly adding one original must not reset a previously edited copy or
-  // bring back the retired starter catalog. Its fixed ID makes retries safe.
   if (getRecipe(id)) return {recipeId: id, added: false};
   const deletion = sync.deleted.recipes.find(item => item.id === id);
   const now = timestamp(deletion && deletion.updatedAt);
@@ -605,35 +651,79 @@ function updateLog(logId, input) {
   return logId;
 }
 
-function matchingMealLog(plan) {
-  return state.logs.find(log => log.date === plan.date && log.meal === plan.meal && log.recipeId === plan.recipeId);
+function matchingMealLog(plan, recipeId) {
+  if (recipeId !== undefined) {
+    return state.logs.find(log => log.date === plan.date && log.meal === plan.meal && log.recipeId === recipeId);
+  }
+  const ids = planRecipeIds(plan);
+  return state.logs.find(log => log.date === plan.date && log.meal === plan.meal && ids.includes(log.recipeId));
+}
+
+function parsePlanEntry(entry) {
+  const customDishes = normalizeCustomDishes(entry.customDishes);
+  if (!customDishes) return null;
+  let recipeIds = [];
+  if (entry.recipeIds !== undefined) {
+    if (!Array.isArray(entry.recipeIds) || new Set(entry.recipeIds).size !== entry.recipeIds.length) return null;
+    if (entry.recipeIds.some(id => typeof id !== 'string' || !id)) return null;
+    if (entry.recipeId !== undefined && entry.recipeId !== (entry.recipeIds[0] || '')) return null;
+    recipeIds = entry.recipeIds.slice();
+  } else if (entry.recipeId !== undefined && entry.recipeId !== '') {
+    if (typeof entry.recipeId !== 'string') return null;
+    recipeIds = [entry.recipeId];
+  }
+  const total = recipeIds.length + customDishes.length;
+  if (!total || total > MAX_DISHES_PER_MEAL) return null;
+  return {recipeIds, customDishes};
 }
 
 function saveMealPlans(entries, options = {}) {
   init();
   if (!Array.isArray(entries) || entries.length > 3000 || !isObject(options) ||
-    options.expected !== undefined && !Array.isArray(options.expected)) fail('餐单格式不正确，请重新选菜。');
+    options.expected !== undefined && !Array.isArray(options.expected) ||
+    options.removeIds !== undefined && !Array.isArray(options.removeIds)) fail('餐单格式不正确，请重新选菜。');
   const current = new Map((state.mealPlans || []).map(plan => [plan.id, plan]));
   const expected = options.expected && new Map(options.expected.map(plan => [plan.id, plan]));
-  const comparable = plan => plan ? JSON.stringify([plan.id, plan.date, plan.meal, plan.recipeId, plan.createdAt || 0, plan.updatedAt || 0]) : '';
-  const ids = new Set(), updates = [];
+  const comparable = plan => plan ? JSON.stringify([plan.id, plan.date, plan.meal, planRecipeIds(plan), planCustomDishes(plan), plan.createdAt || 0, plan.updatedAt || 0]) : '';
+  const ids = new Set(), updates = [], removals = [];
   for (const entry of entries) {
-    if (!isObject(entry) || !validPlanDate(entry.date) || !validMeal(entry.meal) ||
-      !state.recipes.some(recipe => recipe.id === entry.recipeId)) fail('餐单中的菜谱或日期已失效，请重新选菜。');
+    const parsed = isObject(entry) ? parsePlanEntry(entry) : null;
+    if (!isObject(entry) || !validPlanDate(entry.date) || !validMeal(entry.meal) || !parsed ||
+      !parsed.recipeIds.every(recipeId => state.recipes.some(recipe => recipe.id === recipeId))) {
+      fail('餐单中的菜谱或日期已失效，请重新选菜。');
+    }
+    const {recipeIds, customDishes} = parsed;
     const id = planId(entry.date, entry.meal), previous = current.get(id);
-    if (ids.has(id)) fail('同一餐只能安排一道菜，请检查餐单。');
+    if (ids.has(id)) fail('同一餐请合并在一组菜谱中保存，请检查餐单。');
     ids.add(id);
     if (expected && comparable(previous) !== comparable(expected.get(id))) fail('这份餐单已被更新，请重新打开后再安排。');
-    if (previous && previous.recipeId === entry.recipeId) continue;
-    if (previous && matchingMealLog(previous)) fail('这餐已有用餐记录，请先修改或删除记录后再换菜。');
+    const previousIds = previous ? planRecipeIds(previous) : [];
+    const previousCustom = previous ? planCustomDishes(previous) : [];
+    if (previous && sameRecipeIds(previousIds, recipeIds) && sameRecipeIds(previousCustom, customDishes)) continue;
+    if (previous && previousIds.some(recipeId => !recipeIds.includes(recipeId) && matchingMealLog(previous, recipeId))) {
+      fail('这餐已有用餐记录，请先修改或删除记录后再换菜。');
+    }
     const tombstone = (sync.deleted.mealPlans || []).find(item => item.id === id);
     const now = timestamp(Math.max(previous && (previous.updatedAt || previous.createdAt) || 0, tombstone && tombstone.updatedAt || 0));
-    updates.push({id, date: entry.date, meal: entry.meal, recipeId: entry.recipeId,
+    updates.push({id, date: entry.date, meal: entry.meal, recipeId: recipeIds[0] || '',
+      ...(recipeIds.length > 1 ? {recipeIds} : {}),
+      ...(customDishes.length ? {customDishes} : {}),
       createdAt: previous ? previous.createdAt : now, updatedAt: now});
   }
-  if (!updates.length) return entries.map(entry => clone(current.get(planId(entry.date, entry.meal))));
+  const removeSet = new Set();
+  for (const id of options.removeIds || []) {
+    if (!validPlanId(id) || ids.has(id) || removeSet.has(id)) fail('餐单格式不正确，请重新选菜。');
+    removeSet.add(id);
+    const previous = current.get(id);
+    if (expected && comparable(previous) !== comparable(expected.get(id))) fail('这份餐单已被更新，请重新打开后再安排。');
+    if (!previous) continue;
+    if (matchingMealLog(previous)) fail('这餐已有用餐记录，请先修改或删除记录后再移除安排。');
+    removals.push(id);
+  }
+  if (!updates.length && !removals.length) return entries.map(entry => clone(current.get(planId(entry.date, entry.meal))));
   commit(next => {
     const plans = new Map((next.mealPlans || []).map(plan => [plan.id, plan]));
+    removals.forEach(id => plans.delete(id));
     updates.forEach(plan => plans.set(plan.id, plan));
     next.mealPlans = Array.from(plans.values());
   });
@@ -653,17 +743,18 @@ function completeMeal(input) {
   init();
   if (!isObject(input)) fail('请选择要完成的一餐。');
   const plan = (state.mealPlans || []).find(item => item.id === input.planId);
-  if (!plan || input.recipeId !== undefined && input.recipeId !== plan.recipeId) fail('这餐安排已有变化，请重新打开后记录。');
+  const dishIds = plan ? planRecipeIds(plan) : [];
+  const targetRecipeId = input.recipeId !== undefined ? input.recipeId : (plan && plan.recipeId);
+  if (!plan || !dishIds.includes(targetRecipeId)) fail('这餐安排已有变化，请重新打开后记录。');
   if (!validDate(plan.date)) fail('只能完成今天或之前的一餐。');
-  const existing = matchingMealLog(plan);
+  const existing = matchingMealLog(plan, targetRecipeId);
   if (existing) return existing.id;
-  // Every device must use exactly the same completion ID. Choosing a suffix
-  // from its local history would duplicate meals when two offline views differ.
-  const logId = 'meal-log-' + plan.id;
+  const isPrimary = targetRecipeId === plan.recipeId;
+  const logId = dishCompletionLogId(plan.id, targetRecipeId, isPrimary);
   if (state.logs.some(log => log.id === logId)) fail('这餐原来的记录已被调整，请修改原记录，或通过「记一餐」补充。');
   const deletion = sync.deleted.logs.find(item => item.id === logId);
   const now = timestamp(deletion && deletion.updatedAt);
-  const log = {id: logId, recipeId: plan.recipeId, date: plan.date, meal: plan.meal,
+  const log = {id: logId, recipeId: targetRecipeId, date: plan.date, meal: plan.meal,
     rating: input.rating === undefined ? 0 : Number(input.rating), portion: input.portion == null ? '' : input.portion,
     note: input.note == null ? '' : input.note, createdAt: now, updatedAt: now};
   commit(next => { next.logs.push(log); });
@@ -714,9 +805,6 @@ function importBackup(text, options) {
   let parsed;
   try { parsed = JSON.parse(text); } catch (error) { fail('这个文件不是有效的 JSON 备份。'); }
   const incoming = removeUnusedStarterRecipes(validateData(parsed));
-  // Only the portable importer may request repair after a failed local-file read.
-  // Re-check the exact recipe at commit time so asynchronous file work cannot
-  // replace a photo or edit made since that availability check.
   const repairs = new Map(options && Array.isArray(options.repairMissingPhotos) ?
     options.repairMissingPhotos.map(item => [item.id, item.photo]) : []);
   const sameExceptPhoto = (a, b) => {
@@ -731,9 +819,6 @@ function importBackup(text, options) {
     const restoreKnownDeletion = (item, tombstones) => {
       const deletion = tombstones.get(item.id);
       if (!deletion) return item;
-      // Import is an explicit restoration only for a deletion this device has
-      // already observed. Keep its tombstone for older devices, and advance the
-      // restored version so the next sync cannot immediately delete it again.
       return Object.assign({}, item, {updatedAt: timestamp(Math.max(deletion.updatedAt, item.updatedAt || item.createdAt || 0))});
     };
     const recipes = new Map(next.recipes.map(recipe => [recipe.id, recipe]));
@@ -755,8 +840,6 @@ function importBackup(text, options) {
       const local = logs.get(log.id), deletion = deletedLogs.get(log.id);
       const boundary = Math.max(local.createdAt, local.updatedAt, deletion ? deletion.updatedAt : 0);
       if (log.createdAt <= boundary) return;
-      // Portable backups omit deletions. Record the locally verified boundary
-      // with the replacement so its next sync cannot inherit the old recorder.
       deletedLogs.set(log.id, {id: log.id, updatedAt: boundary});
       logs.set(log.id, log);
     };
@@ -772,11 +855,9 @@ function importBackup(text, options) {
       }
       else if (log.recipeId !== local.recipeId && log.updatedAt > local.updatedAt &&
         log.createdAt > Math.max(local.createdAt, local.updatedAt) && log.id.startsWith('meal-log-')) {
-        // The recorded date/meal may be edited; the stable ID retains its original slot.
         const originalPlanId = log.id.slice('meal-log-'.length);
         if (!validPlanId(originalPlanId)) return;
         if (originalPlanId !== planId(log.date, log.meal)) {
-          // Moved history is independent of later changes to its original plan.
           replaceRebuiltMeal(log);
           return;
         }
@@ -784,9 +865,6 @@ function importBackup(text, options) {
         if (plan && plan.recipeId === log.recipeId) rebuiltMeals.push({log, plan});
       }
     });
-    // A deleted completion can be rebuilt with another dish under the same
-    // stable slot ID. Accept an unmoved generation only together with its plan;
-    // ordinary log IDs still cannot change recipes during backup import.
     for (const {log, plan} of rebuiltMeals) {
       const localPlan = (next.mealPlans || []).find(item => item.id === plan.id);
       if (localPlan && localPlan.recipeId !== plan.recipeId && (plan.updatedAt <= localPlan.updatedAt ||
@@ -802,8 +880,9 @@ function importBackup(text, options) {
       for (const plan of incoming.mealPlans) {
         const local = plans.get(plan.id);
         if (!local) plans.set(plan.id, restoreKnownDeletion(plan, deletedPlans));
-        else if (plan.updatedAt > local.updatedAt && !next.logs.some(log =>
-          log.date === local.date && log.meal === local.meal && log.recipeId === local.recipeId)) plans.set(plan.id, plan);
+        else if (plan.updatedAt > local.updatedAt && !planRecipeIds(local).some(recipeId =>
+          !planRecipeIds(plan).includes(recipeId) && next.logs.some(log =>
+            log.date === local.date && log.meal === local.meal && log.recipeId === recipeId))) plans.set(plan.id, plan);
       }
       next.mealPlans = Array.from(plans.values());
     }

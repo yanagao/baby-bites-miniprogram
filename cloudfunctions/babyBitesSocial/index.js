@@ -544,12 +544,13 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
 
   const feedback = createFeedback({cloud, db, get, write, collection, profile, isPublished, profileIdFor,
     defaultProfileName, committedSnapshot, activeRecipe, assertCommitted, publicInventory, now, unique});
-  const mealPlans = createMealPlans({get, profile, profileIdFor, recipeIdFor, isPublished, renderRecipe,
-    committedSnapshot, activeRecipe, scopeKey, isProfileId, pageOffset, reject,
+  const mealPlans = createMealPlans({cloud, get, profile, profileIdFor, recipeIdFor, isPublished, renderRecipe,
+    committedSnapshot, activeRecipe, scopeKey, isProfileId, pageOffset, reject, unique, codeExtension,
+    rejectCodeUnavailable, photoTTL: PHOTO_TTL,
     assertCommitted: (owner, account, readOnly) => assertCommitted(readOnly ? readOnlyDatabase : db, owner, account),
     async ensureProfile(owner, account) {
       await db.runTransaction(async transaction => {
-        await assertCommitted(transaction, owner, account);
+        if (account) await assertCommitted(transaction, owner, account);
         await writeDefaultProfile(transaction, owner, profileIdFor(owner));
       });
       return profile(profileIdFor(owner));
@@ -579,8 +580,8 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
         return result;
       };
       const scopedActions = ['mine', 'previewPublication', 'familyRecipeLink', 'publish', 'updatePublished', 'unpublish', 'syncPublications',
-        'follow', 'shareCode', 'recordSave', 'addCooksnap', 'deleteCooksnap', 'shareMealPlan'];
-      const scopeDatabase = event.action === 'profileMealPlans' || event.action === 'mealPlan' ? readOnlyDatabase : db;
+        'follow', 'shareCode', 'recordSave', 'addCooksnap', 'deleteCooksnap', 'shareMealPlan', 'shareWeekMealPlan', 'weekShareCode'];
+      const scopeDatabase = ['profileMealPlans', 'mealPlan', 'weekMealPlan'].includes(event.action) ? readOnlyDatabase : db;
       let scopeState;
       if ((event.expectedScope !== undefined && !['updateProfile', 'checkProfile'].includes(event.action)) || scopedActions.includes(event.action)) {
         scopeState = await families.resolve(owner, ENV, scopeDatabase);

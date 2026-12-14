@@ -6,6 +6,7 @@
     "t-popup": "/miniprogram_npm/tdesign-miniprogram/popup/popup",
     "t-notice-bar": "/miniprogram_npm/tdesign-miniprogram/notice-bar/notice-bar",
     "t-navbar": "/miniprogram_npm/tdesign-miniprogram/navbar/navbar",
+    "food-art": "/components/food-art/index",
     "bottom-navigation": "/components/bottom-navigation/index"
   }
 }

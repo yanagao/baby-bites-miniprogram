@@ -325,10 +325,11 @@ function createFamily({cloud, db, now = Date.now, random = size => crypto.random
       const id = log.id.slice('meal-log-'.length);
       // A moved history entry no longer protects the plan at its original slot.
       if (id !== `meal-${log.date}-${log.meal}`) return;
+      const planDishes = item => item && Array.isArray(item.recipeIds) && item.recipeIds.length ? item.recipeIds : item ? [item.recipeId] : [];
       const previousPlan = (previous.data.mealPlans || []).find(plan => plan.id === id);
-      if (!previousPlan || previousPlan.recipeId !== log.recipeId) return;
+      if (!previousPlan || !planDishes(previousPlan).includes(log.recipeId)) return;
       const index = incoming.data.mealPlans.findIndex(plan => plan.id === id), plan = incoming.data.mealPlans[index];
-      if (plan && plan.recipeId === log.recipeId) return;
+      if (plan && planDishes(plan).includes(log.recipeId)) return;
       const deletion = incoming.deleted.mealPlans.find(item => item.id === id);
       const updatedAt = Math.min(Number.MAX_SAFE_INTEGER,
         Math.max(previousPlan.updatedAt, plan ? plan.updatedAt : 0, deletion ? deletion.updatedAt : 0) + 1);

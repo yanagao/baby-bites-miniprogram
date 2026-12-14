@@ -26,6 +26,7 @@ Page({
     ratingOptions: [{ label: '不太喜欢', value: 1 }, { label: '还不错', value: 2 }, { label: '很喜欢', value: 3 }],
     form: { name: '', minutes: '20', ingredients: '', steps: '', note: '' },
     photo: '', photoDisplay: '', choosingPhoto: false, saving: false, error: '', editing: false, builtIn: false, sourceRecipe: false, missingRecipe: false,
+    sourceCustomDish: '',
     nameError: '', minutesError: '', ingredientsError: '', stepsError: '', ratingError: '',
     discardVisible: false
   },
@@ -54,6 +55,17 @@ Page({
         textureIndex: textures.indexOf(recipe.texture), photo: recipe.photo || '', photoDisplay: familyPhotos.photoURL(recipe.photo || ''),
         ...ageGroupFields(recipeAges.recipeAgeGroups(recipe))
       });
+    } else if (typeof options.customDish === 'string' && options.customDish) {
+      let decoded = options.customDish;
+      try { decoded = decodeURIComponent(options.customDish); } catch (_) {}
+      const customName = String(decoded || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 40);
+      if (customName) {
+        this._sourceCustomDish = customName;
+        this.setData({
+          sourceCustomDish: customName,
+          form: Object.assign({}, this.data.form, { name: customName })
+        });
+      }
     }
     this.initialAgeGroups = this.data.ageGroups.slice();
     this.initialDraft = this.draftSnapshot();
@@ -68,7 +80,8 @@ Page({
     this._photoRequest = (this._photoRequest || 0) + 1;
     this.discardStagedPhoto(); this.releasePreparedPhoto(); this.pendingPhoto = null;
     this.original = null;
-    this.setData({form: {name: '', minutes: '20', ingredients: '', steps: '', note: ''}, photo: '', photoDisplay: '', choosingPhoto: false, error: '家庭或账号已变化，请重新打开菜谱。', discardVisible: false});
+    this._sourceCustomDish = '';
+    this.setData({form: {name: '', minutes: '20', ingredients: '', steps: '', note: ''}, sourceCustomDish: '', photo: '', photoDisplay: '', choosingPhoto: false, error: '家庭或账号已变化，请重新打开菜谱。', discardVisible: false});
   },
   assertDraftAccount() {
     if (this._pageUnloaded) throw Error('页面已关闭，请重新打开后操作。');
@@ -257,7 +270,16 @@ Page({
       if (this.data.ageGroupsDirty) recipe.ageGroups = recipeAges.normalizeAgeGroups(this.data.ageGroups);
       else delete recipe.ageGroups;
       this.assertDraftAccount();
-      const recipeId = store.saveRecipe(recipe, !this.data.editing && this.data.recordMeal ? this.data.rating : 0);
+      const ratingArg = !this.data.editing && this.data.recordMeal ? this.data.rating : 0;
+      const recipeId = this._sourceCustomDish
+        ? store.saveRecipe(recipe, ratingArg, {linkCustomDish: this._sourceCustomDish})
+        : store.saveRecipe(recipe, ratingArg);
+      if (this._sourceCustomDish && typeof this.getOpenerEventChannel === 'function') {
+        const channel = this.getOpenerEventChannel();
+        if (channel && typeof channel.emit === 'function') {
+          channel.emit('customDishPromoted', {recipeId, customDish: this._sourceCustomDish, name: recipe.name});
+        }
+      }
       this.stagedPhotoPath = '';
       this.initialDraft = this.draftSnapshot();
       wx.showToast({ title: '菜谱已保存', icon: 'success' });

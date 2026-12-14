@@ -1,6 +1,6 @@
 'use strict';
 
-const {validPlanId} = require('./meal-plans');
+const {validPlanId, planRecipeIds, planCustomDishes} = require('./meal-plans');
 
 // This module is shared with the cloud function. It deliberately has no wx or SDK dependency.
 const copy = value => JSON.parse(JSON.stringify(value));
@@ -162,9 +162,19 @@ function mergeSnapshots(local, remote, family = false, editedPhotoIds) {
     }
   });
   mealPlans.forEach((plan, id) => {
-    if (!recipes.has(plan.recipeId)) {
+    const ids = planRecipeIds(plan);
+    const remaining = ids.filter(recipeId => recipes.has(recipeId));
+    const custom = planCustomDishes(plan);
+    if (!remaining.length && !custom.length) {
       mealPlans.delete(id);
-      deletedPlans.set(id, {id, updatedAt: Math.max(timeOf(plan), timeOf(deletedPlans.get(id)), timeOf(deletedRecipes.get(plan.recipeId)))});
+      const maxDeletion = Math.max(0, ...ids.map(recipeId => timeOf(deletedRecipes.get(recipeId))));
+      deletedPlans.set(id, {id, updatedAt: Math.max(timeOf(plan), timeOf(deletedPlans.get(id)), maxDeletion)});
+    } else if (remaining.length < ids.length) {
+      const updated = {id: plan.id, date: plan.date, meal: plan.meal, recipeId: remaining[0] || '',
+        ...(remaining.length > 1 ? {recipeIds: remaining} : {}),
+        ...(custom.length ? {customDishes: custom} : {}),
+        createdAt: plan.createdAt || 0, updatedAt: plan.updatedAt || 0};
+      mealPlans.set(id, updated);
     }
   });
   const localProfile = {nickname: local.data.nickname, updatedAt: local.data.profileUpdatedAt || 0};

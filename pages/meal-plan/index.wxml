@@ -1,34 +1,112 @@
 <t-navbar title="安排餐单" placeholder left-arrow delta="{{0}}" bind:go-back="back" />
 <view class="plan-page">
-  <block wx:if="{{!locked}}">
-    <view class="page-title">一周餐单</view>
-    <view class="plan-intro">确认并同步后，餐单安排会展示在主页。{{familyActive ? '家人也可以一起查看和记录。' : ''}}</view>
-    <picker mode="date" value="{{start}}" start="{{today}}" disabled="{{saving}}" bindchange="changeStart">
-      <view class="plan-range"><t-icon name="calendar" size="22" /><text>{{rangeLabel}}</text><text class="plan-range-action">调整日期</text><t-icon name="chevron-right" size="18" /></view>
-    </picker>
-    <view class="plan-days">
-      <button wx:for="{{days}}" wx:key="date" class="plan-day {{item.selected && !wholeWeek ? 'plan-day-selected' : ''}}" data-date="{{item.date}}" disabled="{{saving}}" bindtap="chooseDay" aria-selected="{{item.selected && !wholeWeek}}"><text class="plan-weekday">{{item.weekday}}</text><text class="plan-day-number">{{item.day}}</text><view class="plan-dot {{item.count ? 'plan-dot-filled' : ''}}" /></button>
-    </view>
-    <view class="plan-date-heading"><view class="plan-date-title">{{wholeWeek ? '整周安排' : selectedLabel}}</view><button class="plan-text-button" bindtap="toggleWeek" disabled="{{saving}}">{{wholeWeek ? '按天看' : '整周看'}}<t-icon name="chevron-right" size="18" /></button></view>
-    <view wx:if="{{!count}}" class="plan-empty-note">从早餐、午餐或晚餐开始选菜，也可以只安排需要的几餐。</view>
-    <view wx:for="{{visibleDays}}" wx:for-item="day" wx:key="date" class="plan-day-group">
-      <view wx:if="{{wholeWeek}}" class="plan-group-title">{{day.label}}</view>
-      <view wx:for="{{day.meals}}" wx:for-item="meal" wx:key="id" class="plan-meal">
-        <image wx:if="{{meal.recipe && meal.recipe.displayPhoto}}" class="plan-photo" src="{{meal.recipe.displayPhoto}}" mode="aspectFill" />
-        <view wx:else class="plan-photo plan-photo-empty"><t-icon name="rice" size="32" /></view>
-        <view class="plan-meal-body"><view class="plan-meal-label">{{meal.label}}</view><view class="plan-recipe-name">{{meal.recipe ? meal.recipe.name : (meal.missing ? '菜谱已移除，请重新选择' : '未安排')}}</view><view wx:if="{{meal.recipe}}" class="plan-recipe-meta">{{meal.recipe.minutes}} 分钟 · {{meal.recipe.texture}}</view><view wx:if="{{meal.recipe && meal.recipe.allergyWarning}}" class="plan-allergy">{{meal.recipe.allergyWarning}}</view><view wx:if="{{meal.completed}}" class="plan-completed"><t-icon name="check" size="16" />已做 · 可在餐单中修改记录</view></view>
-        <button wx:if="{{!meal.completed}}" class="plan-choose" data-date="{{meal.date}}" data-meal="{{meal.meal}}" bindtap="openPicker" disabled="{{saving}}">{{meal.recipe ? '换菜' : '选菜'}}<t-icon name="chevron-right" size="18" /></button>
-      </view>
-    </view>
-  </block>
-  <view wx:if="{{error}}" class="plan-error" role="alert">{{error}}</view>
-  <t-button wx:if="{{locked}}" theme="primary" variant="text" block bind:tap="back">返回餐单</t-button>
+<block wx:if="{{!locked}}">
+<view class="page-title">一周食谱</view>
+<view class="plan-intro">每餐可搭配多道菜，简单菜品可直接填名字；排好后可生成带小程序码的一周食谱图或分享给家人。{{familyActive ? '家人也可以一起查看和记录。' : ''}}</view>
+<picker mode="date" value="{{start}}" start="{{today}}" disabled="{{saving}}" bindchange="changeStart">
+<view class="plan-range"><t-icon name="calendar" size="22" /><text>{{rangeLabel}}</text><text class="plan-range-action">调整日期</text><t-icon name="chevron-right" size="18" /></view>
+</picker>
+<view class="plan-days">
+<button wx:for="{{days}}" wx:key="date" class="plan-day {{item.selected && !wholeWeek ? 'plan-day-selected' : ''}}" data-date="{{item.date}}" disabled="{{saving}}" bindtap="chooseDay" aria-selected="{{item.selected && !wholeWeek}}"><text class="plan-weekday">{{item.weekday}}</text><text class="plan-day-number">{{item.day}}</text><view class="plan-dot {{item.count ? 'plan-dot-filled' : ''}}" /></button>
 </view>
-<view wx:if="{{!locked}}" class="plan-footer"><view class="plan-count">已安排 <text>{{count}}</text> / 21 餐</view><view class="plan-confirm"><t-button theme="primary" block shape="round" loading="{{saving}}" disabled="{{saving || !count}}" bind:tap="save">确认餐单</t-button></view></view>
+<view class="plan-date-heading"><view class="plan-date-title">{{wholeWeek ? '整周安排' : selectedLabel}}</view><button class="plan-text-button" bindtap="toggleWeek" disabled="{{saving}}">{{wholeWeek ? '按天看' : '整周看'}}<t-icon name="chevron-right" size="18" /></button></view>
+<view wx:if="{{!count}}" class="plan-empty-note">可从食谱库勾选菜谱，也可以直接填写「水煮蛋、蒸红薯」等简单菜名。</view>
+<view wx:for="{{visibleDays}}" wx:for-item="day" wx:key="date" class="plan-day-group">
+<view wx:if="{{wholeWeek}}" class="plan-group-title">{{day.label}}</view>
+<view wx:for="{{day.meals}}" wx:for-item="meal" wx:key="id" class="plan-meal-card">
+<view class="plan-meal-header"><view class="plan-meal-label">{{meal.label}}</view><text class="plan-meal-count">{{meal.dishes.length ? '共 ' + meal.dishes.length + ' 道' : '未安排'}}</text></view>
+<view wx:for="{{meal.dishes}}" wx:for-item="dish" wx:key="key" class="plan-dish-row {{dish.rowIndex > 0 ? 'plan-dish-row-next' : ''}}">
+<block wx:if="{{dish.kind === 'custom'}}">
+<view class="plan-photo plan-photo-custom"><food-art name="{{dish.artName}}" size="68" /></view>
+<view class="plan-meal-body"><view class="plan-recipe-name">{{dish.customName}}</view><view class="plan-recipe-meta">简单搭配 · 可补充完整菜谱</view></view>
+<view class="plan-dish-actions">
+<button class="plan-supplement" data-date="{{meal.date}}" data-meal="{{meal.meal}}" data-index="{{dish.index}}" data-custom="{{dish.customName}}" bindtap="supplementCustomDish" disabled="{{saving}}">补充菜谱</button>
+<view class="plan-dish-subactions">
+<button class="plan-choose" data-date="{{meal.date}}" data-meal="{{meal.meal}}" data-kind="custom" data-index="{{dish.index}}" bindtap="openPicker" disabled="{{saving}}">换菜</button>
+<button class="plan-remove" data-date="{{meal.date}}" data-meal="{{meal.meal}}" data-kind="custom" data-index="{{dish.index}}" bindtap="removeDish" disabled="{{saving}}" aria-label="移除这道菜">移除</button>
+</view>
+</view>
+</block>
+<block wx:else>
+<image wx:if="{{dish.recipe && dish.recipe.displayPhoto}}" class="plan-photo" src="{{dish.recipe.displayPhoto}}" mode="aspectFill" />
+<view wx:else class="plan-photo plan-photo-empty"><t-icon name="rice" size="30" /></view>
+<view class="plan-meal-body">
+<view class="plan-recipe-name">{{dish.recipe ? dish.recipe.name : '菜谱已移除，请重新选择'}}</view>
+<view wx:if="{{dish.recipe}}" class="plan-recipe-meta">{{dish.recipe.minutes}} 分钟 · {{dish.recipe.texture}}</view>
+<view wx:if="{{dish.recipe && dish.recipe.allergyWarning}}" class="plan-allergy">{{dish.recipe.allergyWarning}}</view>
+<view wx:if="{{dish.completed}}" class="plan-completed"><t-icon name="check" size="16" />已做 · 可在餐单中修改记录</view>
+</view>
+<view wx:if="{{!dish.completed}}" class="plan-dish-actions">
+<button class="plan-choose" data-date="{{meal.date}}" data-meal="{{meal.meal}}" data-kind="recipe" data-index="{{dish.index}}" bindtap="openPicker" disabled="{{saving}}">换菜</button>
+<button class="plan-remove" data-date="{{meal.date}}" data-meal="{{meal.meal}}" data-kind="recipe" data-index="{{dish.index}}" bindtap="removeDish" disabled="{{saving}}" aria-label="移除这道菜">移除</button>
+</view>
+</block>
+</view>
+<button wx:if="{{meal.canAdd}}" class="plan-add-dish {{meal.dishes.length ? 'plan-add-dish-after' : ''}}" hover-class="plan-add-dish-pressed" data-date="{{meal.date}}" data-meal="{{meal.meal}}" data-mode="add" bindtap="openPicker" disabled="{{saving}}"><t-icon name="add" size="32rpx" /><text>{{meal.dishes.length ? '继续加菜' : '选菜 / 直接填菜名'}}</text></button>
+</view>
+</view>
+</block>
+<view wx:if="{{error}}" class="plan-error" role="alert">{{error}}</view>
+<t-button wx:if="{{locked}}" theme="primary" variant="text" block bind:tap="back">返回餐单</t-button>
+</view>
+<view wx:if="{{!locked}}" class="plan-footer">
+<view class="plan-count">已排 <text>{{count}}</text> 餐<text wx:if="{{dishCount}}" class="plan-dish-total"> · {{dishCount}} 道菜</text></view>
+<view class="plan-footer-actions">
+<view class="plan-poster-btn"><t-button theme="primary" variant="outline" block shape="round" disabled="{{saving || !dishCount}}" bind:tap="generatePoster">生成图片</t-button></view>
+<view class="plan-confirm"><t-button theme="primary" block shape="round" loading="{{saving}}" disabled="{{saving || !canSave}}" bind:tap="save">确认餐单</t-button></view>
+</view>
+</view>
 <t-popup visible="{{pickerVisible}}" placement="bottom" bind:visible-change="pickerChange">
-  <view class="plan-picker"><view class="plan-picker-heading"><view><view class="plan-picker-title">选一道菜</view><view class="plan-picker-subtitle">{{pickerTitle}}</view></view><button class="plan-close" bindtap="closePicker" aria-label="关闭选菜"><t-icon name="close" size="22" /></button></view>
-    <view class="plan-search"><t-icon name="search" size="20" /><input value="{{search}}" maxlength="60" placeholder="搜索菜名或食材" bindinput="searchRecipes" /></view>
-    <scroll-view scroll-y class="plan-picker-list"><button wx:for="{{pickerRecipes}}" wx:key="id" class="plan-picker-recipe" data-id="{{item.id}}" bindtap="selectRecipe"><image wx:if="{{item.displayPhoto}}" class="plan-picker-photo" src="{{item.displayPhoto}}" mode="aspectFill" /><view wx:else class="plan-picker-photo plan-photo-empty"><t-icon name="rice" size="24" /></view><view class="plan-picker-body"><view class="plan-picker-name">{{item.name}}</view><view class="plan-recipe-meta">{{item.minutes}} 分钟 · {{item.ageLabel}}</view><view wx:if="{{item.allergyWarning}}" class="plan-allergy">{{item.allergyWarning}}</view></view><t-icon name="chevron-right" size="18" /></button><view wx:if="{{!pickerRecipes.length}}" class="plan-picker-empty">{{search ? '没有找到匹配的菜谱，换个关键词试试。' : '食谱里还没有菜谱，可以先返回添加。'}}</view></scroll-view>
-  </view>
+<view class="plan-picker">
+<view class="plan-picker-heading">
+<view><view class="plan-picker-title">{{pickerMode === 'add' ? '添加本餐菜品（可多选）' : '换一道菜'}}</view><view class="plan-picker-subtitle">{{pickerTitle}}{{pickerMode === 'add' ? ' · 已选 ' + pickerCount + '/' + maxDishes + ' 道' : ''}}</view></view>
+<button class="plan-close" bindtap="closePicker" aria-label="关闭选菜"><t-icon name="close" size="22" /></button>
+</view>
+<view class="plan-custom-box">
+<view class="plan-custom-title">简单菜品直接填（免建菜谱）</view>
+<view class="plan-custom-input-row">
+<input class="plan-custom-input" value="{{customInput}}" maxlength="40" confirm-type="done" placeholder="如：水煮蛋、蒸红薯、酸奶…" bindinput="inputCustomDish" bindconfirm="addCustomDish" />
+<button class="plan-custom-btn" disabled="{{!customInputTrimmed}}" bindtap="addCustomDish">{{pickerMode === 'add' ? '添加' : '换成这道'}}</button>
+</view>
+<view class="plan-custom-chips">
+<button wx:for="{{quickCustomChips}}" wx:key="name" class="plan-custom-chip {{item.selected ? 'plan-custom-chip-active' : ''}}" data-name="{{item.name}}" bindtap="toggleQuickCustomDish">{{item.selected ? '✓ ' : '+ '}}{{item.name}}</button>
+<button wx:for="{{extraCustomTags}}" wx:key="*this" class="plan-custom-chip plan-custom-chip-active" data-name="{{item}}" bindtap="toggleQuickCustomDish">✓ {{item}}</button>
+</view>
+</view>
+<view wx:if="{{pickerNotice}}" class="plan-picker-notice">{{pickerNotice}}</view>
+<view class="plan-cookbook-label">从食谱库选择</view>
+<view class="plan-search"><t-icon name="search" size="20" /><input value="{{search}}" maxlength="60" placeholder="搜索食谱库菜名或食材" bindinput="searchRecipes" /></view>
+<scroll-view scroll-y class="plan-picker-list">
+<button wx:for="{{pickerRecipes}}" wx:key="id" class="plan-picker-recipe {{item.selected ? 'plan-picker-recipe-selected' : ''}}" data-id="{{item.id}}" bindtap="selectRecipe">
+<image wx:if="{{item.displayPhoto}}" class="plan-picker-photo" src="{{item.displayPhoto}}" mode="aspectFill" />
+<view wx:else class="plan-picker-photo plan-photo-empty"><t-icon name="rice" size="24" /></view>
+<view class="plan-picker-body"><view class="plan-picker-name">{{item.name}}</view><view class="plan-recipe-meta">{{item.minutes}} 分钟 · {{item.ageLabel}}</view><view wx:if="{{item.allergyWarning}}" class="plan-allergy">{{item.allergyWarning}}</view></view>
+<text wx:if="{{item.locked}}" class="plan-picker-tag">已做</text>
+<t-icon wx:elif="{{item.selected}}" name="check-circle-filled" size="22" color="#55bba4" />
+<t-icon wx:else name="chevron-right" size="18" />
+</button>
+<view wx:if="{{!pickerRecipes.length}}" class="plan-picker-empty">{{search ? '食谱库中没有匹配项，可直接在上方输入菜名添加。' : '食谱库暂时还没有菜谱，可直接在上方填菜名排餐。'}}</view>
+</scroll-view>
+<view wx:if="{{pickerMode === 'add'}}" class="plan-picker-footer"><t-button theme="primary" block shape="round" bind:tap="closePicker">选好了（已选 {{pickerCount}} 道）</t-button></view>
+</view>
 </t-popup>
+<t-popup visible="{{posterVisible}}" placement="center" close-on-overlay-click="{{!savingPoster}}" bind:visible-change="posterVisibleChange">
+<view class="weekly-poster-modal">
+<view class="weekly-poster-heading"><text>一周食谱图</text><button disabled="{{savingPoster}}" bindtap="closePoster" aria-label="关闭食谱图"><t-icon name="close" size="34rpx" /></button></view>
+<scroll-view class="weekly-poster-scroll" scroll-y enhanced show-scrollbar="{{false}}">
+<image wx:if="{{posterPath}}" src="{{posterPath}}" class="weekly-poster-image" mode="widthFix" show-menu-by-longpress bindtap="previewPoster" aria-label="点击全屏预览或长按保存转发一周食谱图" />
+<view wx:else class="weekly-poster-placeholder"><image src="/assets/cute/pocket-mascot.png" mode="aspectFit" aria-hidden="true" /><view class="muted">{{posterLoading ? '正在生成一周食谱图…' : '食谱图尚未生成'}}</view></view>
+<view wx:if="{{posterError}}" class="weekly-poster-note">{{posterError}}</view>
+<view wx:elif="{{posterPath}}" class="weekly-poster-note">点击图片可全屏查看，长按可直接发送给家人</view>
+</scroll-view>
+<view class="weekly-poster-actions">
+<t-button wx:if="{{posterPath && posterCanShare}}" theme="primary" shape="round" block icon="share" open-type="share" disabled="{{savingPoster}}">分享小程序给朋友</t-button>
+<t-button wx:if="{{posterPath}}" theme="primary" variant="{{posterCanShare ? 'outline' : 'base'}}" shape="round" block disabled="{{savingPoster}}" loading="{{savingPoster}}" bind:tap="savePoster">保存食谱长图到相册</t-button>
+<t-button wx:elif="{{!posterLoading}}" theme="primary" shape="round" block bind:tap="generatePoster">重新生成</t-button>
+<t-button wx:if="{{posterPath}}" theme="primary" variant="text" block disabled="{{savingPoster}}" bind:tap="previewPoster">全屏预览长图</t-button>
+<t-button wx:if="{{albumDenied}}" theme="primary" variant="text" size="small" bind:tap="albumSettings">设置相册权限</t-button>
+</view>
+</view>
+</t-popup>
+<canvas canvas-id="weekly-menu-canvas" class="weekly-poster-canvas" style="width: 600px; height: {{posterCanvasHeight}}px;" aria-hidden="true" />
 <t-dialog visible="{{discardVisible}}" title="{{discardTitle}}" content="{{discardText}}" confirm-btn="放弃安排" cancel-btn="继续安排" bind:confirm="confirmDiscard" bind:cancel="cancelDiscard" />
