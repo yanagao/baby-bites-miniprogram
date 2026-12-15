@@ -18,10 +18,14 @@
 <view wx:for="{{meal.dishes}}" wx:for-item="dish" wx:key="key" class="plan-dish-row {{dish.rowIndex > 0 ? 'plan-dish-row-next' : ''}}">
 <block wx:if="{{dish.kind === 'custom'}}">
 <view class="plan-photo plan-photo-custom"><food-art name="{{dish.artName}}" size="68" /></view>
-<view class="plan-meal-body"><view class="plan-recipe-name">{{dish.customName}}</view><view class="plan-recipe-meta">简单搭配 · 可补充完整菜谱</view></view>
+<view class="plan-meal-body">
+<view class="plan-recipe-name">{{dish.customName}}</view>
+<view class="plan-recipe-meta">简单搭配 · 可补充完整菜谱</view>
+<view wx:if="{{dish.completed}}" class="plan-completed"><t-icon name="check" size="16" />已做 · 可在餐单中修改记录</view>
+</view>
 <view class="plan-dish-actions">
 <button class="plan-supplement" data-date="{{meal.date}}" data-meal="{{meal.meal}}" data-index="{{dish.index}}" data-custom="{{dish.customName}}" bindtap="supplementCustomDish" disabled="{{saving}}">补充菜谱</button>
-<view class="plan-dish-subactions">
+<view wx:if="{{!dish.completed}}" class="plan-dish-subactions">
 <button class="plan-choose" data-date="{{meal.date}}" data-meal="{{meal.meal}}" data-kind="custom" data-index="{{dish.index}}" bindtap="openPicker" disabled="{{saving}}">换菜</button>
 <button class="plan-remove" data-date="{{meal.date}}" data-meal="{{meal.meal}}" data-kind="custom" data-index="{{dish.index}}" bindtap="removeDish" disabled="{{saving}}" aria-label="移除这道菜">移除</button>
 </view>

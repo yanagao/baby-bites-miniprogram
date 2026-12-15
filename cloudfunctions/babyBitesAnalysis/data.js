@@ -66,19 +66,21 @@ function buildFeedingData(snapshot, {now = Date.now(), source, query = {}} = {})
     (left.createdAt || 0) - (right.createdAt || 0) || left.id.localeCompare(right.id));
   const recipes = new Map(data.recipes.map(recipe => [recipe.id, recipe]));
   const summary = {recordCount: logs.length, recordedDays: new Set(logs.map(log => log.date)).size,
-    distinctRecipes: new Set(logs.map(log => log.recipeId)).size, ratingCounts: {unrated: 0, disliked: 0, okay: 0, liked: 0},
+    distinctRecipes: new Set(logs.map(log => log.recipeId || ('custom:' + (log.customDish || '')))).size, ratingCounts: {unrated: 0, disliked: 0, okay: 0, liked: 0},
     mealCounts: {breakfast: 0, lunch: 0, dinner: 0, unspecified: 0}, plannedMealCount: (data.mealPlans || []).filter(within).length};
   for (const log of logs) {
-    if (!recipes.has(log.recipeId) || ![0, 1, 2, 3].includes(log.rating)) reject('用餐记录关联的菜谱或喜好无效。', 'INVALID_SNAPSHOT');
+    if ((!log.customDish && !recipes.has(log.recipeId)) || ![0, 1, 2, 3].includes(log.rating)) reject('用餐记录关联的菜谱或喜好无效。', 'INVALID_SNAPSHOT');
     summary.ratingCounts[['unrated', 'disliked', 'okay', 'liked'][log.rating]]++;
     summary.mealCounts[['breakfast', 'lunch', 'dinner'].includes(log.meal) ? log.meal : 'unspecified']++;
   }
   const records = logs.slice(offset, offset + limit).map(log => {
-    const recipe = recipes.get(log.recipeId);
+    const recipe = log.recipeId ? recipes.get(log.recipeId) : null;
     return {date: log.date, meal: log.meal || null, rating: log.rating, ratingLabel: RATING_LABELS[log.rating],
-      portion: log.portion || '', note: log.note || '', recipe: {name: recipe.name, category: recipe.category, texture: recipe.texture,
+      portion: log.portion || '', note: log.note || '',
+      recipe: recipe ? {name: recipe.name, category: recipe.category, texture: recipe.texture,
         ingredients: recipe.ingredients.map(item => ({name: item.name, amount: item.amount})),
-        ...(recipe.ageGroups === undefined ? {} : {ageGroups: recipe.ageGroups.slice()})}};
+        ...(recipe.ageGroups === undefined ? {} : {ageGroups: recipe.ageGroups.slice()})}
+        : {name: log.customDish, category: '简单搭配', texture: '', ingredients: []}};
   });
   const result = {schemaVersion: 1, source: {type: 'cloud_snapshot', revision: source.revision, updatedAt: source.updatedAt},
     generatedAt: new Date(now).toISOString(), timeZone: 'Asia/Shanghai', period: window,

@@ -45,13 +45,23 @@
 <block wx:if="{{card.isCustom}}">
 <view class="meal-card-main">
 <view class="meal-card-photo meal-photo-empty"><food-art name="{{card.artName}}" size="76" /></view>
-<view class="meal-card-copy"><view class="meal-card-heading"><text class="meal-slot-tag">{{slot.label}}</text></view><view class="meal-card-name">{{card.customName}}</view><view class="meal-card-meta">简单搭配 · 可补充完整菜谱</view></view>
+<view class="meal-card-copy">
+<view class="meal-card-heading"><text class="meal-slot-tag">{{slot.label}}</text><text wx:if="{{card.log}}" class="meal-done-tag"><t-icon name="check" size="22rpx" />已做</text></view>
+<view class="meal-card-name">{{card.customName}}</view>
+<view wx:if="{{card.log}}" class="meal-card-meta">{{card.log.rating ? card.log.ratingName : '喜好待补充'}}{{card.log.portion ? ' · ' + card.log.portion : ''}}</view>
+<view wx:else class="meal-card-meta">简单搭配 · 可补充完整菜谱</view>
+</view>
 </view>
 <view class="meal-card-actions">
 <button class="meal-supplement-button" data-custom="{{card.customName}}" data-scope="{{scope}}" bindtap="supplementCustomDish">补充菜谱</button>
-<button data-meal="{{slot.value}}" data-replace-custom="{{card.customName}}" data-scope="{{scope}}" bindtap="choosePlan">换菜</button>
-<button class="meal-remove-button" data-id="{{card.planId}}" data-custom="{{card.customName}}" data-scope="{{scope}}" bindtap="removePlannedDish">移除</button>
+<button wx:if="{{card.log}}" data-id="{{card.log.id}}" data-scope="{{scope}}" bindtap="editLog">修改记录</button>
+<block wx:else>
+<button wx:if="{{card.planId}}" data-meal="{{slot.value}}" data-replace-custom="{{card.customName}}" data-scope="{{scope}}" bindtap="choosePlan">换菜</button>
+<button wx:if="{{card.planId}}" class="meal-remove-button" data-id="{{card.planId}}" data-custom="{{card.customName}}" data-scope="{{scope}}" bindtap="removePlannedDish">移除</button>
+<button wx:if="{{card.planId}}" class="meal-done-button" disabled="{{future}}" data-id="{{card.planId}}" data-custom="{{card.customName}}" data-scope="{{scope}}" bindtap="openCompletion">{{future ? '当天可记' : '已做'}}</button>
+</block>
 </view>
+<view wx:if="{{card.log && card.log.recordedBy}}" class="meal-recorder">{{card.log.recordedBy.label}}记录</view>
 </block>
 <block wx:else>
 <view class="meal-card-main">
@@ -101,18 +111,18 @@
 <view class="recipe-picker">
 <view class="recipe-picker-header"><view><view class="recipe-picker-title">{{pickerMode === 'plan' ? (pickerAction === 'add' ? '为' + pickerMealLabel + '选菜（可多选）' : '更换' + pickerMealLabel) : '记录哪一道？'}}</view><view class="recipe-picker-date">{{pickerDate}}</view></view><button class="picker-close" disabled="{{savingPlan}}" bindtap="closeRecordPicker" aria-label="关闭选菜"><t-icon name="close" size="22" /></button></view>
 <view wx:if="{{pickerMode === 'record'}}" class="meal-choice-row"><button wx:for="{{mealOptions}}" wx:key="value" class="meal-choice {{pickerMeal === item.value ? 'meal-choice-selected' : ''}}" data-meal="{{item.value}}" bindtap="choosePickerMeal">{{item.label}}</button></view>
-<view wx:if="{{pickerMode === 'plan'}}" class="picker-custom-box">
-<view class="picker-custom-label">简单菜品直接填（免建菜谱）</view>
+<view class="picker-custom-box">
+<view class="picker-custom-label">{{pickerMode === 'record' ? '简单菜品直接记（免建菜谱）' : '简单菜品直接填（免建菜谱）'}}</view>
 <view class="picker-custom-row">
 <input class="picker-custom-input" value="{{pickerCustomInput}}" maxlength="40" confirm-type="done" placeholder="如：水煮蛋、蒸红薯、酸奶…" bindinput="inputPickerCustom" bindconfirm="addPickerCustom" />
-<button class="picker-custom-btn" disabled="{{!pickerCustomTrimmed || savingPlan}}" bindtap="addPickerCustom">{{pickerAction === 'add' ? '添加' : '选中'}}</button>
+<button class="picker-custom-btn" disabled="{{!pickerCustomTrimmed || savingPlan}}" bindtap="addPickerCustom">{{pickerMode === 'record' ? '去记录' : (pickerAction === 'add' ? '添加' : '选中')}}</button>
 </view>
 <view class="picker-custom-chips">
 <button wx:for="{{pickerQuickChips}}" wx:key="name" class="picker-custom-chip {{item.selected ? 'picker-custom-chip-active' : ''}} {{item.inMeal ? 'picker-custom-chip-inmeal' : ''}}" disabled="{{item.inMeal || savingPlan}}" data-name="{{item.name}}" data-scope="{{scope}}" bindtap="togglePickerQuickCustom">{{item.inMeal ? '已排 ' : item.selected ? '✓ ' : '+ '}}{{item.name}}</button>
 <button wx:for="{{pickerExtraTags}}" wx:key="*this" class="picker-custom-chip picker-custom-chip-active" disabled="{{savingPlan}}" data-name="{{item}}" data-scope="{{scope}}" bindtap="togglePickerQuickCustom">✓ {{item}}</button>
 </view>
 </view>
-<view wx:if="{{pickerMode === 'plan'}}" class="picker-custom-label">从食谱库选择</view>
+<view class="picker-custom-label">从食谱库选择</view>
 <input class="meal-picker-search" value="{{pickerSearch}}" bindinput="changePickerSearch" placeholder="搜索食谱库菜谱或食材" />
 <scroll-view scroll-y class="recipe-picker-list {{pickerMode === 'plan' ? 'recipe-picker-list-compact' : ''}} {{!pickerRecipes.length ? 'recipe-picker-list-empty' : ''}}">
 <button wx:for="{{pickerRecipes}}" wx:key="id" class="picker-recipe {{item.selected ? 'picker-recipe-selected' : ''}}" data-id="{{item.id}}" data-scope="{{scope}}" disabled="{{savingPlan}}" bindtap="selectRecipe">
@@ -131,7 +141,7 @@
 <t-popup visible="{{completeVisible}}" placement="bottom" bind:visible-change="completionChange">
 <view class="recipe-picker completion-sheet">
 <view class="recipe-picker-header"><view class="recipe-picker-title">完成这一餐</view><button class="picker-close" disabled="{{completing}}" bindtap="closeCompletion" aria-label="关闭"><t-icon name="close" size="22" /></button></view>
-<view wx:if="{{completion}}" class="completion-recipe"><image wx:if="{{completion.recipe.displayPhoto}}" src="{{completion.recipe.displayPhoto}}" mode="aspectFill" /><view><view class="muted">{{completion.date}} · {{completion.mealLabel}}</view><view class="meal-card-name">{{completion.recipe.name}}</view></view></view>
+<view wx:if="{{completion}}" class="completion-recipe"><view wx:if="{{completion.isCustom}}" class="meal-card-photo meal-photo-empty"><food-art name="{{completion.artName}}" size="76" /></view><image wx:elif="{{completion.recipe && completion.recipe.displayPhoto}}" src="{{completion.recipe.displayPhoto}}" mode="aspectFill" /><view><view class="muted">{{completion.date}} · {{completion.mealLabel}}</view><view class="meal-card-name">{{completion.isCustom ? completion.customName : completion.recipe.name}}</view></view></view>
 <view class="meal-plan-footnote">顺便记下用餐情况（选填）</view>
 <view class="meal-slot-title">宝宝喜欢吗？</view>
 <view class="meal-choice-row"><button wx:for="{{completionRatings}}" wx:key="value" class="meal-choice {{completionRating === item.value ? 'meal-choice-selected' : ''}}" data-value="{{item.value}}" disabled="{{completing}}" bindtap="rateCompletion">{{item.label}}</button></view>

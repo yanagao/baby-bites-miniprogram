@@ -197,8 +197,6 @@ async function readFamilySnapshot(result, owner, scope) {
   if (typeof result.snapshotURL !== 'string' || result.snapshotURL.length > 8192 || !/^https:\/\/[^\s]+$/.test(result.snapshotURL)) {
     fail('家庭数据下载地址无效，请重新同步。');
   }
-  // Large snapshots travel through an expiring authorized storage URL because
-  // the mini-program cloud-function response is limited to 1 MiB.
   const download = await call(wx, 'downloadFile', {url: result.snapshotURL});
   return readDownloadedSnapshot(download, owner, scope, true);
 }
@@ -210,8 +208,6 @@ function photoType(data, unreadableMessage) {
   let bytes;
   const unreadable = unreadableMessage || '照片无法读取，请重新选择照片后同步。';
   try {
-    // WeChat can return a genuine ArrayBuffer from another JS realm. Its native
-    // tag and backing buffer remain valid even when instanceof is false.
     if (data && Object.prototype.toString.call(data) === '[object ArrayBuffer]') {
       const length = data.byteLength;
       if (!Number.isSafeInteger(length) || length < 0) fail(unreadable);
@@ -261,7 +257,6 @@ async function uploadPhotos(snapshot, owner, uploadedPhotos) {
         try { result = await call(fs(), 'readFile', {filePath: prepared.filePath}); }
         catch (_) { fail(unreadableMessage); }
         const type = photoType(result && result.data, unreadableMessage);
-        // Keep the original key across conflict retries and shared photo paths.
         uploadedPhotos.set(localPath, await uploadOwned(prepared.filePath, owner, 'photos', type));
       } finally { if (prepared) await prepared.cleanup(); }
     }
@@ -304,19 +299,12 @@ async function synchronize() {
     const localInfo = store.getSyncInfo();
     if (remoteInfo.revision < localInfo.revision) fail('云端版本早于本机缓存，本机数据已保留，请稍后重试。');
     if (!remoteInfo.fileID && !localInfo.hasLocalData) return;
-    // An older parser may have discarded fields while saving this same revision.
-    // Only skip a snapshot fully applied by the current parser and persisted with
-    // its schema marker; upgrades must restore the complete remote data first.
     if (remoteInfo.fileID && !localInfo.dirty && localInfo.hasLocalData && localInfo.snapshotCurrent &&
       remoteInfo.revision === localInfo.revision) return;
-    // Capture this sequence before any download or upload. applySyncedSnapshot
-    // merges edits made during these awaits and leaves them pending for another pass.
     const local = normalizeSnapshot(store.getSyncSnapshot(), owner, true, scope);
     let editedPhotoIds;
     if (scope.kind === 'family') {
       editedPhotoIds = store.pendingFamilyPhotoIds();
-      // Existing caches predate edit tracking. Local/staged files still prove
-      // an unsynced selection; an empty value alone does not prove a removal.
       for (const recipe of local.data.recipes) {
         if (recipe.photo && !familyFile(recipe.photo, scope, 'photos')) editedPhotoIds.add(recipe.id);
       }
@@ -330,10 +318,6 @@ async function synchronize() {
       require('./family-photos').install(remoteInfo.photoURLs, synchronizingScopeKey);
     } else remote = remoteInfo.fileID ? await downloadSnapshot(remoteInfo.fileID, owner) : emptySnapshot();
     const snapshot = mergeSnapshots(local, remote, scope.kind === 'family', editedPhotoIds);
-    // Retire only after merging, so remote edits and meal references can keep
-    // a formerly bundled recipe. The family server treats omitted items as
-    // deletions: retain its compatibility rows on upload and retire them only
-    // in the local store, avoiding tombstones that erase offline meal history.
     if (scope.kind !== 'family') snapshot.data = removeUnusedStarterRecipes(snapshot.data);
     await uploadPhotos(snapshot, owner, uploadedPhotos);
     assertOwner(owner);
@@ -353,8 +337,6 @@ async function synchronize() {
         fail('云端尚未确认本次保存，本机数据已保留，请重试同步。');
       }
     } finally {
-      // A timed-out commit may already have succeeded. Never delete its cloud file,
-      // nor previously committed files that another device may still be reading.
       await removeLocal(filePath);
     }
     if (result.conflict) { remoteInfo = result; continue; }
@@ -400,8 +382,6 @@ function syncNow(options = {}) {
     !localInfo.dirty && !localInfo.blocked && !disconnected && !status.identityInvalid &&
     age >= 0 && age < FOREGROUND_CHECK_INTERVAL) return Promise.resolve(getStatus());
   if (timer) { clearTimeout(timer); timer = null; }
-  // Joining the current check does not request another one. Store changes still
-  // queue a pass, and edits made without start() are detected by the dirty check.
   if (inFlight) return inFlight;
   if (disconnected) {
     publish({state: 'pending', message: '等待联网同步，本机修改已保留。'});
@@ -424,25 +404,17 @@ function syncNow(options = {}) {
           onUpdated: () => publish({publicationVersion: status.publicationVersion + 1})});
         } catch (error) {
           if (!error || !error.publicationPending) throw error;
-          // Finish private edits queued during a failed public update, without
-          // retrying the same public failure in a loop. A later sync retries it.
           publicationError = error;
         }
       }
-      // A change made before the captured snapshot may already be committed by
-      // this pass. Only edits still pending need another private check.
       queued = store.getSyncInfo().dirty;
     } while (queued && !disconnected);
     lastSyncedEpoch = ownerEpoch;
-    // Public discovery is a separate projection of the committed data. Its
-    // failure must not block family reads or imply that baby records were lost.
     publish({state: store.getSyncInfo().dirty ? 'pending' : 'synced',
       message: store.getSyncInfo().dirty ? '本机修改等待同步' : publicationError ? publicationError.userMessage : '已同步当前微信账号',
       publicationPending: Boolean(publicationError), publicationMessage: publicationError ? publicationError.userMessage : '',
       publicationErrorCode: publicationError ? publicationError.code : '', lastSyncedAt: Date.now()});
   }).catch(error => {
-    // A failing request never triggers its own retry loop. A later edit, reconnect,
-    // foreground event or explicit retry can start a new attempt.
     queued = false;
     onFailure(error);
   }).then(() => { synchronizingScopeKey = null; synchronizingEpoch = null; inFlight = null; return getStatus(); });

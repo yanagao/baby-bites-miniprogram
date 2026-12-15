@@ -197,3 +197,107 @@ test('render downloads and draws bottom MiniProgram QR code when codeURL is prov
   assert.equal(pageData.posterCanvasHeight, withoutQrHeight);
   assert.equal(drawnImages.length, 0);
 });
+
+test('openPagePoster renders immediately when cloud QR is slow, upgrades with QR once ready, and hits local QR disk cache on subsequent opens with zero network calls', async () => {
+  const storage = new Map();
+  const files = new Set();
+  const unlinked = [];
+  let exportSeq = 0;
+  const fakeCtx = {
+    createLinearGradient: () => ({addColorStop() {}}),
+    setFillStyle() {}, setStrokeStyle() {}, setLineWidth() {}, setFontSize() {}, setTextAlign() {},
+    fillRect() {}, fill() {}, stroke() {}, beginPath() {}, closePath() {}, moveTo() {}, lineTo() {},
+    quadraticCurveTo() {}, arc() {}, clip() {}, save() {}, restore() {}, drawImage() {},
+    fillText() {}, measureText: text => ({width: String(text).length * 14}),
+    draw(_reserve, cb) { cb(); }
+  };
+  global.wx = {
+    env: {USER_DATA_PATH: '/userdata'},
+    getAccountInfoSync: () => ({miniProgram: {envVersion: 'release'}}),
+    getStorageSync: k => storage.get(k),
+    setStorageSync: (k, v) => storage.set(k, v),
+    createCanvasContext: () => fakeCtx,
+    getImageInfo: ({success}) => success({path: '/assets/cute/pocket-mascot.png', width: 80, height: 80}),
+    downloadFile: ({success}) => {
+      const tmp = '/tmp/dl-qr.png';
+      files.add(tmp);
+      success({statusCode: 200, tempFilePath: tmp});
+    },
+    canvasToTempFilePath: opts => {
+      exportSeq += 1;
+      const fp = `/tmp/export-${exportSeq}-${opts.height}.jpg`;
+      files.add(fp);
+      opts.success({tempFilePath: fp});
+    },
+    getFileSystemManager: () => ({
+      accessSync: fp => { if (!files.has(fp)) throw Error('ENOENT'); },
+      copyFileSync: (src, dest) => { if (!files.has(src)) throw Error('ENOENT'); files.add(dest); },
+      unlink: ({filePath}) => { files.delete(filePath); unlinked.push(filePath); }
+    })
+  };
+
+  const PROFILE = 'a1b2c3d4e5f607189900aabbccddeeff';
+  const input = {
+    nickname: '小团子',
+    start: START,
+    end: calendar.shiftDate(START, 6),
+    days: Array.from({length: 7}, (_, i) => ({
+      date: calendar.shiftDate(START, i),
+      meals: i === 0 ? [{meal: 'breakfast', label: '早餐', dishes: ['南瓜粥', '水煮蛋']}] : []
+    }))
+  };
+
+  // 1. Slow cloud QR (260ms): first paint finishes BEFORE cloud QR returns!
+  let fetchCount = 0;
+  let releaseQr;
+  const qrGate = new Promise(resolve => { releaseQr = resolve; });
+  const page1 = {
+    _posterRequest: 1,
+    data: {posterPath: '', posterLoading: true, posterCanShare: false},
+    setData(patch) { Object.assign(this.data, patch); }
+  };
+  await poster.openPagePoster(page1, {
+    scope: 'family:test',
+    start: START,
+    input,
+    request: 1,
+    guard: () => {},
+    canShare: () => true,
+    fetchCode: async () => {
+      fetchCount += 1;
+      await qrGate;
+      return {profileId: PROFILE, authorName: '厨房', start: START, hasCommittedWeek: true, codeURL: 'https://cdn.example/wqr.png'};
+    }
+  });
+  assert.equal(page1.data.posterLoading, false, 'poster is already visible before slow cloud QR finishes');
+  assert.ok(page1.data.posterPath, 'first-stage local poster path is set immediately');
+  assert.equal(page1.data.posterCanShare, false);
+  const firstStagePath = page1.data.posterPath;
+
+  // Release cloud QR -> upgrades poster in background and caches QR to USER_DATA_PATH
+  releaseQr();
+  await page1._qrUpgradeTask;
+  assert.equal(page1.data.posterCanShare, true);
+  assert.notEqual(page1.data.posterPath, firstStagePath, 'upgraded poster replaces initial no-QR poster');
+  assert.ok(unlinked.includes(firstStagePath), 'initial no-QR temp poster is unlinked after upgrade');
+
+  // 2. Second open for same week hits persistent USER_DATA_PATH QR cache with ZERO cloud calls!
+  const page2 = {
+    _posterRequest: 2,
+    data: {posterPath: '', posterLoading: true, posterCanShare: false},
+    setData(patch) { Object.assign(this.data, patch); }
+  };
+  await poster.openPagePoster(page2, {
+    scope: 'family:test',
+    start: START,
+    input,
+    request: 2,
+    guard: () => {},
+    canShare: () => true,
+    fetchCode: async () => { throw Error('must not call network on local QR cache hit'); }
+  });
+  assert.equal(fetchCount, 1);
+  assert.equal(page2.data.posterLoading, false);
+  assert.equal(page2.data.posterCanShare, true);
+  assert.ok(page2.data.posterPath.includes('-' + (poster.computeLayout({...input, hasCode: true}).height) + '.jpg'));
+});

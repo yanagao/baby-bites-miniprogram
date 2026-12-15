@@ -2,11 +2,8 @@
 
 const {validPlanId, planRecipeIds, planCustomDishes} = require('./meal-plans');
 
-// This module is shared with the cloud function. It deliberately has no wx or SDK dependency.
 const copy = value => JSON.parse(JSON.stringify(value));
 const timeOf = value => {
-  // Unedited starter recipes must not overrule a cloud edit or deletion merely
-  // because this device initialized its examples more recently.
   if (value && value.isExample === true && !value.updatedAt) return 0;
   return Number(value && (value.updatedAt || value.createdAt)) || 0;
 };
@@ -23,7 +20,6 @@ function prefer(a, b) {
   if (!a) return b;
   if (!b) return a;
   if (timeOf(a) !== timeOf(b)) return timeOf(a) > timeOf(b) ? a : b;
-  // Uploading a local image changes only its location, never the edit timestamp.
   const cloudA = typeof a.photo === 'string' && a.photo.indexOf('cloud://') === 0;
   const cloudB = typeof b.photo === 'string' && b.photo.indexOf('cloud://') === 0;
   if (cloudA !== cloudB) return cloudA ? a : b;
@@ -40,9 +36,6 @@ function newerMealGeneration(a, b, deletionBoundaries) {
     const deletion = deleted.get(a.id);
     return deletion && (createdA > timeOf(deletion)) !== (createdB > timeOf(deletion));
   });
-  // Concurrent first completions can have different creation times. Only an
-  // observed deletion separates generations. A later deletion must not hide a
-  // boundary already observed by the other device.
   return separated ? createdA > createdB ? a : b : null;
 }
 
@@ -70,10 +63,6 @@ function mergeAllergies(local, remote) {
   const a = entry(local), b = entry(remote);
   let selected = !a ? b : !b ? a : a.updatedAt > b.updatedAt ? a : b;
   if (a && b && a.updatedAt === b.updatedAt && stableJSON(a.allergies) !== stableJSON(b.allergies)) {
-    // Two devices can save different settings in the same millisecond. Keep
-    // every recorded food on a tie; only a strictly newer edit can remove one.
-    // Never truncate an oversized union: callers retain their original data
-    // when this throws, so the user can reconcile the records explicitly.
     const allergies = [...new Set(a.allergies.concat(b.allergies))].sort();
     if (allergies.length > 50) {
       const error = Error('过敏食物合并后超过 50 项，请先整理记录后重试。');
@@ -90,13 +79,8 @@ function keepRemoteAttribution(merged, remote, field, family, deletionBoundaries
     const current = merged.get(item.id);
     if (!current) continue;
     const mealLog = field === 'recordedBy' && isMealLog(current);
-    // Do not transfer the old generation's recorder onto a rebuilt meal. Keep
-    // any imported claim intact so the server can distinguish it from a fresh,
-    // unclaimed completion and decide whether the attribution is verifiable.
     if (mealLog && newerMealGeneration(current, item, deletionBoundaries)) continue;
     const createdCurrent = Number(current.createdAt) || 0, createdRemote = Number(item.createdAt) || 0;
-    // An older separating deletion may already be lost. If both identities
-    // precede a known deletion, preserve the selected history for the server.
     if (mealLog && createdCurrent !== createdRemote && (deletionBoundaries || []).some(deleted => {
       const boundary = deleted.get(item.id);
       return boundary && timeOf(boundary) >= Math.max(createdCurrent, createdRemote);
@@ -119,11 +103,7 @@ function mergeFamilyPhotos(recipes, local, remote, editedPhotoIds) {
     const current = remoteRecipes.get(recipe.id);
     let photo = current ? current.photo : recipe.photo;
     if (edits.has(recipe.id)) photo = edits.get(recipe.id);
-    // A restore can bring back a no-longer-readable family file. The cloud
-    // accepts only currently referenced family files or caller-owned uploads.
     if (/^cloud:\/\/[^/]+\/families\//.test(photo) && !referenced.has(photo)) photo = current ? current.photo : '';
-    // Publishing compares the recipe timestamp. A photo edit merged into a
-    // newer remote title must still produce a new public revision.
     const updatedAt = current && photo !== current.photo && timeOf(recipe) <= timeOf(current) ? timeOf(current) + 1 : recipe.updatedAt;
     if (recipe.photo !== photo || recipe.updatedAt !== updatedAt) recipes.set(recipe.id, {...recipe, photo, updatedAt});
   }
@@ -137,25 +117,16 @@ function mergeSnapshots(local, remote, family = false, editedPhotoIds) {
   const hasMealPlans = local.data.mealPlans !== undefined || remote.data.mealPlans !== undefined;
   const deletedPlans = mergeTombstones(local.deleted.mealPlans, remote.deleted.mealPlans);
   const recipes = mergeItems(local.data.recipes, remote.data.recipes, deletedRecipes);
-  // Choose among surviving generations. If the newer one was itself deleted,
-  // preserve an explicitly restored older record without relabeling its owner.
   const survivingLogs = items => items.filter(log => !isMealLog(log) || !deletedLogs.has(log.id) ||
     timeOf(log) > timeOf(deletedLogs.get(log.id)));
   const logs = mergeItems(survivingLogs(local.data.logs), survivingLogs(remote.data.logs), deletedLogs,
     (a, b) => newerMealGeneration(a, b, logDeletionBoundaries) || prefer(a, b));
   const mealPlans = mergeItems(local.data.mealPlans, remote.data.mealPlans, deletedPlans);
-  // Upload acknowledgements may add authoritative provenance while another
-  // local edit is still pending. Keep that provenance even when content wins
-  // a same-timestamp merge on the client.
-  // On a family snapshot an absent field also carries information: the
-  // historical attribution cannot be verified. Drop any cached backup claim.
   keepRemoteAttribution(recipes, remote.data.recipes, 'createdBy', family);
   keepRemoteAttribution(logs, remote.data.logs, 'recordedBy', family, logDeletionBoundaries);
   if (family && editedPhotoIds) mergeFamilyPhotos(recipes, local.data.recipes, remote.data.recipes, editedPhotoIds);
-  // A record cannot survive removal of the recipe it belongs to, even when the
-  // record was added offline after the recipe was deleted on another device.
   logs.forEach((log, id) => {
-    if (!recipes.has(log.recipeId)) {
+    if (!log.customDish && !recipes.has(log.recipeId)) {
       logs.delete(id);
       const recipeDeletion = deletedRecipes.get(log.recipeId);
       deletedLogs.set(id, {id, updatedAt: Math.max(timeOf(log), timeOf(deletedLogs.get(id)), timeOf(recipeDeletion))});

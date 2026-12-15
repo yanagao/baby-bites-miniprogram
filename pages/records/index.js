@@ -44,7 +44,7 @@ pickerCustomInput: '', pickerCustomTrimmed: '', pickerCustomDishes: [], pickerQu
 pickerDate: '', savingPlan: false, mealOptions: MEALS,
 completeVisible: false, completion: null, completionRating: 0, completionPortion: '', completing: false,
 completionRatings: [{value: 1, label: '不太喜欢'}, {value: 2, label: '还不错'}, {value: 3, label: '很喜欢'}],
-completionPortions: ['尝了几口', '吃了一些', '光盘啦'],
+completionPortions: ['尝了几口', '吃了一些', '吃了大半', '光盘啦'],
 filters: [{value: 'all', name: '全部'}, {value: '3', name: '很喜欢'}, {value: '2', name: '还不错'}, {value: '1', name: '不太喜欢'}]
 },
 onLoad() {
@@ -114,10 +114,13 @@ cards.push({key: plan.id + ':' + recipeId, planId: plan.id, recipeId, isCustom: 
 });
 customList.forEach(customName => {
 plannedDishCount += 1;
-cards.push({key: plan.id + ':custom:' + customName, planId: plan.id, isCustom: true, customName, artName: artNameFor(customName), log: null});
+const done = matching.find(log => !usedLogIds.has(log.id) && log.customDish === customName);
+if (done) usedLogIds.add(done.id);
+cards.push({key: plan.id + ':custom:' + customName, planId: plan.id, isCustom: true, customName, artName: artNameFor(customName), log: done || null});
 });
 matching.filter(log => !usedLogIds.has(log.id)).forEach(log => {
-if (recipeMap.has(log.recipeId)) cards.push({key: log.id, recipeId: log.recipeId, isCustom: false, recipe: recipeMap.get(log.recipeId), log});
+if (log.customDish) cards.push({key: log.id, isCustom: true, customName: log.customDish, artName: artNameFor(log.customDish), log});
+else if (recipeMap.has(log.recipeId)) cards.push({key: log.id, recipeId: log.recipeId, isCustom: false, recipe: recipeMap.get(log.recipeId), log});
 });
 const slotTotal = planIds.length + customList.length;
 return {...meal, cards, plannedDishCount: slotTotal, canAddPlan: slotTotal < MAX_DISHES};
@@ -212,7 +215,7 @@ this.setData({dayShareVisible: false, dayShareLoading: false, dayShareError: '',
 dayShareChange(event) { if (!event.detail.visible) this.closeDayShare(); },
 disposeWeekPoster(silent = false) {
 this._posterRequest = (this._posterRequest || 0) + 1;
-this._posterShare = null;
+this._posterShare = null; this._qrUpgradeTask = null;
 const oldShare = this._posterShareImage; this._posterShareImage = '';
 if (this.data.posterPath || oldShare) {
 try {
@@ -234,7 +237,7 @@ const poster = require('../../utils/weekly-menu-poster');
 if (this.data.posterPath) poster.remove(this.data.posterPath);
 if (this._posterShareImage) { poster.remove(this._posterShareImage); this._posterShareImage = ''; }
 const request = ++this._posterRequest, scope = scopeOf();
-this._posterShare = null;
+this._posterShare = null; this._qrUpgradeTask = null;
 const guard = () => {
 if (this._disposed || request !== this._posterRequest || scope !== scopeOf() || !this.checkScope()) {
 const error = Error('CANCELLED'); error.code = 'CANCELLED'; throw error;
@@ -243,22 +246,21 @@ const error = Error('CANCELLED'); error.code = 'CANCELLED'; throw error;
 this.setData({posterVisible: true, posterLoading: true, posterPath: '', posterError: '',
 posterCanShare: false, savingPoster: false, albumDenied: false});
 try {
-const state = store.getState();
-const input = poster.buildWeekPosterData({nickname: state.nickname, start, state});
-const acc = typeof wx !== 'undefined' && typeof wx.getAccountInfoSync === 'function' ? wx.getAccountInfoSync() : null;
-const envVersion = (acc && acc.miniProgram && acc.miniProgram.envVersion) || 'release';
+const state = store.getState(), input = poster.buildWeekPosterData({nickname: state.nickname, start, state});
+const fetchCode = (st, env) => require('../../utils/social').getWeekShareCode(st, env);
+if (typeof poster.openPagePoster === 'function') {
+await poster.openPagePoster(this, {scope, start, input, request, guard, fetchCode, canShare: () => !store.getSyncInfo().dirty});
+} else {
 let codeURL = '';
 try {
-const code = await require('../../utils/social').getWeekShareCode(start, envVersion);
-guard();
+const code = await fetchCode(start, 'release'); guard();
 if (code && code.codeURL) codeURL = code.codeURL;
-if (code && code.hasCommittedWeek && !store.getSyncInfo().dirty) {
-this._posterShare = {profileId: code.profileId, authorName: code.authorName || '小口袋', start, scope};
-}
+if (code && code.hasCommittedWeek && !store.getSyncInfo().dirty) this._posterShare = {profileId: code.profileId, authorName: code.authorName || '小口袋', start, scope};
 } catch (e) { if (e && e.code === 'CANCELLED') throw e; }
-const posterPath = await poster.render(this, {...input, ...(codeURL ? {codeURL, envVersion} : {}), withShareCard: true}, guard);
+const posterPath = await poster.render(this, {...input, ...(codeURL ? {codeURL, envVersion: 'release'} : {}), withShareCard: true}, guard);
 guard();
 this.setData({posterPath, posterLoading: false, posterCanShare: Boolean(this._posterShare)});
+}
 } catch (error) {
 if (!this._disposed && request === this._posterRequest && scope === scopeOf() && this.data.posterVisible) {
 this.setData({posterLoading: false, posterError: error.message || '一周食谱图暂时无法生成，请重试。'});
@@ -272,10 +274,14 @@ if (this.checkScope() && this.data.posterVisible && this.data.posterPath) {
 wx.previewImage({current: this.data.posterPath, urls: [this.data.posterPath]});
 }
 },
-saveWeekPoster() {
+async saveWeekPoster() {
 if (!this.checkScope() || !this.data.posterVisible || !this.data.posterPath || this.data.savingPoster) return;
 const request = this._posterRequest, scope = scopeOf();
 this.setData({savingPoster: true, albumDenied: false, posterError: ''});
+if (this._qrUpgradeTask) {
+try { await this._qrUpgradeTask; } catch (_) {}
+if (this._disposed || request !== this._posterRequest || scope !== scopeOf() || !this.data.posterPath) return;
+}
 wx.saveImageToPhotosAlbum({
 filePath: this.data.posterPath,
 success: () => { if (!this._disposed && request === this._posterRequest && scope === scopeOf()) wx.showToast({title: '食谱图已保存', icon: 'success'}); },
@@ -338,9 +344,16 @@ const raw = typeof (event && event.detail && event.detail.value) === 'string' ? 
 this.setData({pickerCustomInput: raw, pickerCustomTrimmed: raw.trim(), error: ''});
 },
 applyPickerCustom(rawName, toggleWhenSelected = false) {
-if (!this.checkScope() || !this.data.recordPickerVisible || this.data.pickerMode !== 'plan' || this._pendingScope !== scopeOf()) return;
+if (!this.checkScope() || !this.data.recordPickerVisible || this._pendingScope !== scopeOf()) return;
 const name = typeof rawName === 'string' ? rawName.trim() : '';
 if (!isValidCustomDish(name)) { this.setData({error: '请填写 1–' + MAX_CUSTOM_LEN + ' 个字的菜名。'}); return; }
+if (this.data.pickerMode === 'record') {
+const date = this.data.pickerDate, meal = this.data.pickerMeal;
+if (date > selectors.today()) return;
+this.closeRecordPicker();
+wx.navigateTo({url: '/pages/record-editor/index?customDish=' + encodeURIComponent(name) + '&date=' + date + '&meal=' + meal});
+return;
+}
 const basePlan = this._pickerBase && this._pickerBase[0];
 const existingIds = basePlan ? getPlanRecipeIds(basePlan) : [], existingCustom = basePlan ? getPlanCustomDishes(basePlan) : [];
 if (this.data.pickerAction === 'add') {
@@ -474,13 +487,22 @@ this.setData({error: ''}); this.refresh(); wx.showToast({title: '已移除', ico
 },
 openCompletion(event) {
 if (!this.currentEvent(event) || this.data.future) return;
-const data = dataset(event), id = data.id, targetRecipeId = data.recipeId;
-const card = this.data.rows.reduce((all, row) => all.concat(row.cards), [])
-.find(item => item.planId === id && !item.isCustom && !item.log && (!targetRecipeId || item.recipe.id === targetRecipeId));
+const data = dataset(event), id = data.id, targetRecipeId = data.recipeId, targetCustom = typeof data.custom === 'string' ? data.custom : '';
+const allCards = this.data.rows.reduce((all, row) => all.concat(row.cards), []);
 const plan = (store.getState().mealPlans || []).find(item => item.id === id);
-if (!card || !plan || !getPlanRecipeIds(plan).includes(card.recipe.id)) return;
+if (!plan) return;
+if (targetCustom) {
+const card = allCards.find(item => item.planId === id && item.isCustom && !item.log && item.customName === targetCustom);
+if (!card || !getPlanCustomDishes(plan).includes(card.customName)) return;
 this._pendingScope = scopeOf();
-this.setData({completeVisible: true, completion: {planId: id, recipe: card.recipe, date: plan.date,
+this.setData({completeVisible: true, completion: {planId: id, isCustom: true, customName: card.customName, artName: card.artName,
+date: plan.date, mealLabel: MEALS.find(item => item.value === plan.meal).label}, completionRating: 0, completionPortion: '', error: ''});
+return;
+}
+const card = allCards.find(item => item.planId === id && !item.isCustom && !item.log && (!targetRecipeId || item.recipe.id === targetRecipeId));
+if (!card || !getPlanRecipeIds(plan).includes(card.recipe.id)) return;
+this._pendingScope = scopeOf();
+this.setData({completeVisible: true, completion: {planId: id, isCustom: false, recipe: card.recipe, date: plan.date,
 mealLabel: MEALS.find(item => item.value === plan.meal).label}, completionRating: 0, completionPortion: '', error: ''});
 },
 rateCompletion(event) {
@@ -500,7 +522,7 @@ if (!this.checkScope() || this._pendingScope !== scopeOf() || this.data.completi
 this.setData({completing: true, error: ''});
 try {
 const current = this.data.completion;
-store.completeMeal({planId: current.planId, recipeId: current.recipe.id,
+store.completeMeal({planId: current.planId, ...(current.isCustom ? {customDish: current.customName} : {recipeId: current.recipe.id}),
 rating: this.data.completionRating, portion: this.data.completionPortion, note: ''});
 this.setData({completeVisible: false, completion: null}); this.refresh();
 wx.showToast({title: '这一餐已完成', icon: 'success'});

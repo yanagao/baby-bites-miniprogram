@@ -102,10 +102,15 @@ this.render(); this.updateUnloadAlert();
 isDishCompleted(state, date, meal, recipeId) {
 return !!recipeId && state.logs.some(log => log.date === date && log.meal === meal && log.recipeId === recipeId);
 },
+isCustomDishCompleted(state, date, meal, name) {
+return !!name && state.logs.some(log => log.date === date && log.meal === meal && log.customDish === name);
+},
 isCompleted(state, item) {
 const ids = item && Array.isArray(item.recipeIds) ? item.recipeIds : item && item.recipeId ? [item.recipeId] : [];
 const custom = item && Array.isArray(item.customDishes) ? item.customDishes : [];
-return ids.length > 0 && !custom.length && ids.every(recipeId => this.isDishCompleted(state, item.date, item.meal, recipeId));
+return (ids.length + custom.length) > 0 &&
+ids.every(recipeId => this.isDishCompleted(state, item.date, item.meal, recipeId)) &&
+custom.every(name => this.isCustomDishCompleted(state, item.date, item.meal, name));
 },
 totalSlotCount(item) { return item ? (item.recipeIds ? item.recipeIds.length : 0) + (item.customDishes ? item.customDishes.length : 0) : 0; },
 render() {
@@ -123,7 +128,8 @@ completed: this.isDishCompleted(state, item.date, item.meal, recipeId)
 }));
 const customDishesView = customList.map((name, customIndex) => ({
 kind: 'custom', key: 'custom:' + name, rowIndex: recipeDishes.length + customIndex,
-index: customIndex, customName: name, artName: artNameFor(name), completed: false
+index: customIndex, customName: name, artName: artNameFor(name),
+completed: this.isCustomDishCompleted(state, item.date, item.meal, name)
 }));
 const dishes = recipeDishes.concat(customDishesView);
 const validCount = recipeDishes.filter(d => d.recipe).length + customDishesView.length;
@@ -176,7 +182,10 @@ if (!item) return;
 const state = store.getState(), pickerMode = mode === 'add' ? 'add' : 'replace';
 const replaceKind = kind === 'custom' ? 'custom' : 'recipe', replaceIndex = index === undefined ? 0 : Number(index);
 if (pickerMode === 'replace') {
-if (replaceKind === 'recipe') {
+if (replaceKind === 'custom') {
+const targetName = item.customDishes && item.customDishes[replaceIndex];
+if (targetName && this.isCustomDishCompleted(state, date, meal, targetName)) return;
+} else {
 const targetId = item.recipeIds[replaceIndex];
 if (targetId && this.isDishCompleted(state, date, meal, targetId)) return;
 if (!targetId && this.isCompleted(state, item)) return;
@@ -222,6 +231,9 @@ if (this.data.pickerMode === 'add') {
 const existingIdx = item.customDishes.indexOf(name);
 if (existingIdx >= 0) {
 if (toggleWhenPresent) {
+if (this.isCustomDishCompleted(store.getState(), item.date, item.meal, name)) {
+this.setData({pickerNotice: '这道菜已记录用餐，不能取消选择。'}); return;
+}
 item.customDishes.splice(existingIdx, 1);
 this.setData({customInput: '', customInputTrimmed: '', pickerNotice: ''});
 this.render(); this.updateUnloadAlert();
@@ -311,6 +323,7 @@ const idx = Number(index);
 if (!item || !Number.isInteger(idx) || idx < 0) return;
 if (kind === 'custom') {
 if (!item.customDishes || idx >= item.customDishes.length) return;
+if (this.isCustomDishCompleted(store.getState(), date, meal, item.customDishes[idx])) return;
 item.customDishes.splice(idx, 1);
 } else {
 if (idx >= item.recipeIds.length) return;
@@ -405,7 +418,7 @@ finally { if (!this._disposed && !this._locked) this.setData({saving: false}); }
 },
 disposePoster(silent = false) {
 this._posterRequest = (this._posterRequest || 0) + 1;
-this._posterShare = null;
+this._posterShare = null; this._qrUpgradeTask = null;
 const oldShare = this._posterShareImage; this._posterShareImage = '';
 const oldPath = this.data.posterPath;
 if (oldPath || oldShare) {
@@ -426,8 +439,8 @@ if (!this.data.dishCount) { wx.showToast({title: '先安排至少一道菜，再
 const poster = require('../../utils/weekly-menu-poster');
 if (this.data.posterPath) poster.remove(this.data.posterPath);
 if (this._posterShareImage) { poster.remove(this._posterShareImage); this._posterShareImage = ''; }
-const request = ++this._posterRequest, scope = this._scope;
-this._posterShare = null;
+const request = ++this._posterRequest, scope = this._scope, start = this.data.start;
+this._posterShare = null; this._qrUpgradeTask = null;
 const guard = () => {
 if (this._disposed || this._locked || request !== this._posterRequest || scope !== this._scope || !this.checkScope()) {
 const error = Error('CANCELLED'); error.code = 'CANCELLED'; throw error;
@@ -436,22 +449,21 @@ const error = Error('CANCELLED'); error.code = 'CANCELLED'; throw error;
 this.setData({posterVisible: true, posterLoading: true, posterPath: '', posterError: '',
 posterCanShare: false, savingPoster: false, albumDenied: false});
 try {
-const state = store.getState();
-const input = poster.buildWeekPosterData({nickname: state.nickname, start: this.data.start, state, draft: this._draft});
-const acc = typeof wx !== 'undefined' && typeof wx.getAccountInfoSync === 'function' ? wx.getAccountInfoSync() : null;
-const envVersion = (acc && acc.miniProgram && acc.miniProgram.envVersion) || 'release';
+const state = store.getState(), input = poster.buildWeekPosterData({nickname: state.nickname, start, state, draft: this._draft});
+const fetchCode = (st, env) => require('../../utils/social').getWeekShareCode(st, env);
+if (typeof poster.openPagePoster === 'function') {
+await poster.openPagePoster(this, {scope, start, input, request, guard, fetchCode, canShare: () => !this.dirty() && !store.getSyncInfo().dirty});
+} else {
 let codeURL = '';
 try {
-const code = await require('../../utils/social').getWeekShareCode(this.data.start, envVersion);
-guard();
+const code = await fetchCode(start, 'release'); guard();
 if (code && code.codeURL) codeURL = code.codeURL;
-if (code && code.hasCommittedWeek && !this.dirty() && !store.getSyncInfo().dirty) {
-this._posterShare = {profileId: code.profileId, authorName: code.authorName || '小口袋', start: this.data.start, scope};
-}
+if (code && code.hasCommittedWeek && !this.dirty() && !store.getSyncInfo().dirty) this._posterShare = {profileId: code.profileId, authorName: code.authorName || '小口袋', start, scope};
 } catch (e) { if (e && e.code === 'CANCELLED') throw e; }
-const posterPath = await poster.render(this, {...input, ...(codeURL ? {codeURL, envVersion} : {}), withShareCard: true}, guard);
+const posterPath = await poster.render(this, {...input, ...(codeURL ? {codeURL, envVersion: 'release'} : {}), withShareCard: true}, guard);
 guard();
 this.setData({posterPath, posterLoading: false, posterCanShare: Boolean(this._posterShare)});
+}
 } catch (error) {
 if (!this._disposed && !this._locked && request === this._posterRequest && this.data.posterVisible) {
 this.setData({posterLoading: false, posterError: error.message || '一周食谱图暂时无法生成，请重试。'});
@@ -465,10 +477,14 @@ if (this.checkScope() && this.data.posterVisible && this.data.posterPath) {
 wx.previewImage({current: this.data.posterPath, urls: [this.data.posterPath]});
 }
 },
-savePoster() {
+async savePoster() {
 if (!this.checkScope() || !this.data.posterVisible || !this.data.posterPath || this.data.savingPoster) return;
 const request = this._posterRequest;
 this.setData({savingPoster: true, albumDenied: false, posterError: ''});
+if (this._qrUpgradeTask) {
+try { await this._qrUpgradeTask; } catch (_) {}
+if (this._disposed || this._locked || request !== this._posterRequest || !this.data.posterPath) return;
+}
 wx.saveImageToPhotosAlbum({
 filePath: this.data.posterPath,
 success: () => { if (!this._disposed && !this._locked && request === this._posterRequest) wx.showToast({title: '食谱图已保存', icon: 'success'}); },

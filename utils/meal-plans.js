@@ -69,6 +69,10 @@ function dishCompletionLogId(id, recipeId, isPrimary) {
   return 'meal-dish-' + id + '-' + shortHash(recipeId);
 }
 
+function customDishCompletionLogId(id, customDish) {
+  return 'meal-custom-' + id + '-' + shortHash(customDish);
+}
+
 const B64U = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 function encodeWeekScene(profileId, start) {
   if (typeof profileId !== 'string' || !/^[a-f0-9]{32}$/.test(profileId) || !validPlanDate(start)) return '';
@@ -108,6 +112,6 @@ const dishArtName = name => {
 module.exports = {
   MEALS, MAX_DISHES_PER_MEAL, MAX_CUSTOM_DISH_LENGTH, QUICK_CUSTOM_DISHES,
   validMeal, validPlanDate, validPlanId, planId, validCustomDishName, normalizeCustomDishes,
-  planRecipeIds, planCustomDishes, sameRecipeIds, dishCompletionLogId, dishArtName,
+  planRecipeIds, planCustomDishes, sameRecipeIds, dishCompletionLogId, customDishCompletionLogId, dishArtName,
   encodeWeekScene, decodeWeekScene
 };

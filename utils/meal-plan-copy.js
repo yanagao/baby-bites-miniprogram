@@ -193,9 +193,6 @@ async function save(input) {
         recipes.set(recipe.kind + ':' + recipe.id, recipe);
       }
     }
-    // Start reads/downloads together so they share the initial sync instead of
-    // syncing after each import. Settle every task before returning an error or
-    // allowing a retry.
     const results = await Promise.all([...recipes].map(async ([key, recipe]) => {
       check(); checkTarget();
       let result;
@@ -231,8 +228,6 @@ async function save(input) {
         ...(customDishes.length ? {customDishes: customDishes.slice()} : {})});
     }
     check(); checkTarget();
-    // Imports may remain after an error, but the day's arrangements are one
-    // atomic store commit. No await is permitted between this guard and save.
     if (entries.length) store.saveMealPlans(entries, {expected});
     return {date: targetDate, savedCount: entries.length,
       keptCount: latest.rows.filter(row => ['keep', 'locked', 'same'].includes(row.action)).length,

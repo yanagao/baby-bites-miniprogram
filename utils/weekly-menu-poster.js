@@ -3,6 +3,7 @@ const calendar = require('./calendar');
 const {MEALS, planRecipeIds, planCustomDishes} = require('./meal-plans');
 const WIDTH = 600, CARD_HEIGHT = 480, MAX_DEST_HEIGHT = 4000;
 const CANVAS_ID = 'weekly-menu-canvas', MASCOT_SRC = '/assets/cute/pocket-mascot.png';
+const QR_STORE_KEY = 'baby-bites-week-qr-v1';
 const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
 const SHORT_MEAL = {breakfast: '早', lunch: '午', dinner: '晚'};
 const MEAL_STYLES = {
@@ -10,6 +11,7 @@ breakfast: {label: '早餐', bg: '#fff1b8', color: '#8a6d2f'},
 lunch: {label: '午餐', bg: '#dcf3ec', color: '#276e60'},
 dinner: {label: '晚餐', bg: '#e1f3fc', color: '#2b6d8e'}
 };
+let mascotCacheWx = null, mascotCacheVal = null;
 function call(method, options, page) {
 return new Promise((resolve, reject) => {
 const args = Object.assign({}, options, {success: resolve, fail: reject});
@@ -19,6 +21,50 @@ if (page) wx[method](args, page); else wx[method](args);
 function remove(filePath) {
 if (!filePath || typeof wx === 'undefined' || typeof wx.getFileSystemManager !== 'function') return;
 wx.getFileSystemManager().unlink({filePath, fail() {}});
+}
+function getCachedQr(scope, start, envVersion) {
+if (!scope || !start || !envVersion || typeof wx === 'undefined' ||
+typeof wx.getStorageSync !== 'function' || typeof wx.getFileSystemManager !== 'function') return null;
+try {
+const map = wx.getStorageSync(QR_STORE_KEY);
+const entry = map && typeof map === 'object' ? map[scope + '|' + envVersion + '|' + start] : null;
+if (!entry || typeof entry.codePath !== 'string' || !entry.codePath || !/^[a-f0-9]{32}$/.test(entry.profileId || '')) return null;
+const fs = wx.getFileSystemManager();
+if (typeof fs.accessSync === 'function') fs.accessSync(entry.codePath);
+return entry;
+} catch (_) { return null; }
+}
+async function resolveQr(scope, start, envVersion, code) {
+if (!code || typeof code.codeURL !== 'string' || !/^https:\/\/[^\s/@]+(?:\/|$)/.test(code.codeURL)) return null;
+if (typeof wx === 'undefined' || typeof wx.downloadFile !== 'function') return {...code, codePath: '', cached: false};
+let temp = '';
+try {
+const dl = await call('downloadFile', {url: code.codeURL, timeout: 15000});
+temp = (dl && dl.statusCode === 200 && dl.tempFilePath) || '';
+if (!temp) { remove(dl && dl.tempFilePath); return null; }
+const userDir = wx.env && wx.env.USER_DATA_PATH;
+const fs = typeof wx.getFileSystemManager === 'function' ? wx.getFileSystemManager() : null;
+if (code.hasCommittedWeek && scope && userDir && fs && typeof fs.copyFileSync === 'function' && typeof wx.setStorageSync === 'function') {
+const dest = userDir + '/wqr-' + envVersion + '-' + start.replace(/-/g, '') + '-' + code.profileId.slice(0, 8) + '.png';
+try {
+fs.copyFileSync(temp, dest);
+remove(temp); temp = '';
+const prev = (typeof wx.getStorageSync === 'function' && wx.getStorageSync(QR_STORE_KEY)) || {};
+const entries = Object.entries(typeof prev === 'object' && prev ? prev : {});
+const key = scope + '|' + envVersion + '|' + start;
+const filtered = entries.filter(([k]) => k !== key);
+while (filtered.length >= 12) {
+const [, old] = filtered.shift();
+if (old && old.codePath && old.codePath !== dest) remove(old.codePath);
+}
+const entry = {codePath: dest, profileId: code.profileId, authorName: code.authorName || '小口袋', start, envVersion, hasCommittedWeek: true};
+filtered.push([key, entry]);
+wx.setStorageSync(QR_STORE_KEY, Object.fromEntries(filtered));
+return {...entry, cached: true};
+} catch (_) {}
+}
+return {...code, codePath: temp, cached: false};
+} catch (_) { remove(temp); return null; }
 }
 function canvasImagePath(value, fallback) {
 if (typeof value !== 'string' || !value) return fallback;
@@ -109,7 +155,7 @@ if (!input || !Array.isArray(input.days) || !input.days.length) throw Error('一
 const measure = typeof measureDish === 'function' ? measureDish : text => estimateWidth(text, 16);
 const CARD_X = 28, CARD_W = WIDTH - 56, INNER_X = 40, INNER_W = CARD_W - 24;
 const DISH_TEXT_X = INNER_X + 76, DISH_MAX_W = INNER_X + INNER_W - DISH_TEXT_X - 14;
-const LINE_H = 24, CARD_GAP = 14, hasCode = Boolean(input.hasCode || input.codeURL);
+const LINE_H = 24, CARD_GAP = 14, hasCode = Boolean(input.hasCode || input.codePath || input.codeURL);
 const FOOTER_H = hasCode ? 156 : 60;
 let plannedDays = 0, mealCount = 0, dishCount = 0, cursorY = 196;
 const cards = input.days.map(day => {
@@ -118,10 +164,9 @@ const weekday = day.weekday || (parsed ? WEEKDAYS[parsed.getDay()] : '');
 const dayText = day.dayLabel || (parsed ? calendar.dayLabel(date) : date);
 const plannedMeals = (Array.isArray(day.meals) ? day.meals : []).map(meal => {
 const lines = wrapDishes(meal.dishes, DISH_MAX_W, measure);
-const count = (Array.isArray(meal.dishes) ? meal.dishes : []).filter(v => String(v || '').trim()).length;
+const rawDishes = (Array.isArray(meal.dishes) ? meal.dishes : []).map(v => String(v || '').trim()).filter(Boolean);
 return {meal: meal.meal, label: meal.label || (MEAL_STYLES[meal.meal] && MEAL_STYLES[meal.meal].label) || '',
-rawDishes: (Array.isArray(meal.dishes) ? meal.dishes : []).map(v => String(v || '').trim()).filter(Boolean),
-lines, dishCount: count};
+rawDishes, lines, dishCount: rawDishes.length};
 }).filter(meal => meal.lines.length > 0);
 if (!plannedMeals.length) {
 const card = {date, weekday, dayText, empty: true, dishCount: 0, x: CARD_X, y: cursorY, w: CARD_W, h: 48, rows: []};
@@ -172,11 +217,15 @@ function circle(ctx, x, y, radius, color) {
 ctx.setFillStyle(color); ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2); ctx.fill();
 }
 async function loadMascot(guard) {
+if (typeof wx !== 'undefined' && mascotCacheWx === wx && mascotCacheVal) { guard(); return mascotCacheVal; }
 try {
 const info = await call('getImageInfo', {src: MASCOT_SRC});
 guard();
 const path = canvasImagePath(info.path, MASCOT_SRC);
-if (path) return {...info, path};
+if (path) {
+mascotCacheWx = wx; mascotCacheVal = {...info, path};
+return mascotCacheVal;
+}
 } catch (_) { guard(); }
 return null;
 }
@@ -293,9 +342,9 @@ ctx.fillText(truncateLine(second, 484, mRow), 84, y + 40);
 }
 });
 }
-function waitCanvasResize() {
+function waitCanvasResize(fast) {
 return new Promise(resolve => {
-const finish = () => setTimeout(resolve, 60);
+const finish = () => setTimeout(resolve, fast ? 0 : 24);
 if (typeof wx !== 'undefined' && typeof wx.nextTick === 'function') wx.nextTick(finish); else finish();
 });
 }
@@ -316,23 +365,26 @@ try { guard(); } catch (error) { remove(card && card.tempFilePath); throw error;
 return (card && card.tempFilePath) || '';
 }
 async function render(page, input, guard = () => {}) {
-let codePath = '';
+let downloadedCode = '';
+let codePath = input && typeof input.codePath === 'string' ? input.codePath : '';
 try {
 guard();
-if (input && typeof input.codeURL === 'string' && /^https:\/\/[^\s/@]+(?:\/|$)/.test(input.codeURL) &&
+if (!codePath && input && typeof input.codeURL === 'string' && /^https:\/\/[^\s/@]+(?:\/|$)/.test(input.codeURL) &&
 typeof wx !== 'undefined' && typeof wx.downloadFile === 'function') {
 try {
-const dl = await call('downloadFile', {url: input.codeURL, timeout: 20000});
+const dl = await call('downloadFile', {url: input.codeURL, timeout: 15000});
 const candidate = dl && dl.tempFilePath ? dl.tempFilePath : '';
-if (dl && dl.statusCode === 200 && candidate) codePath = candidate;
+if (dl && dl.statusCode === 200 && candidate) { downloadedCode = candidate; codePath = candidate; }
 else remove(candidate);
 } catch (_) {}
 }
 const ctx = wx.createCanvasContext(CANVAS_ID, page);
-const layout = computeLayout({...input, codeURL: '', hasCode: Boolean(codePath)}, makeMeasurer(ctx, 16));
+const layout = computeLayout({...input, codeURL: '', codePath: '', hasCode: Boolean(codePath)}, makeMeasurer(ctx, 16));
 if (page && typeof page.setData === 'function') {
+const sameH = page._lastPosterCanvasH === layout.height;
+page._lastPosterCanvasH = layout.height;
 page.setData({posterCanvasHeight: layout.height});
-await waitCanvasResize();
+await waitCanvasResize(sameH);
 guard();
 }
 const mascot = await loadMascot(guard);
@@ -345,7 +397,7 @@ await new Promise(resolve => ctx.draw(false, resolve));
 guard();
 const result = await call('canvasToTempFilePath', {
 canvasId: CANVAS_ID, x: 0, y: 0, width: layout.width, height: layout.height,
-destWidth: layout.destWidth, destHeight: layout.destHeight, fileType: 'png'
+destWidth: layout.destWidth, destHeight: layout.destHeight, fileType: 'jpg', quality: 0.92
 }, page);
 try { guard(); } catch (error) { remove(result && result.tempFilePath); throw error; }
 if (!result || !result.tempFilePath) throw Error('食谱图还未生成，请重试。');
@@ -367,6 +419,66 @@ if (err && err.code === 'CANCELLED') throw err;
 }
 }
 return result.tempFilePath;
-} finally { remove(codePath); }
+} finally { remove(downloadedCode); }
 }
-module.exports = {CANVAS_ID, WIDTH, CARD_HEIGHT, MAX_DEST_HEIGHT, wrapDishes, buildWeekPosterData, computeLayout, render, renderShareCard, remove};
+async function openPagePoster(page, {scope, start, input, canShare, fetchCode, request, guard}) {
+const acc = typeof wx !== 'undefined' && typeof wx.getAccountInfoSync === 'function' ? wx.getAccountInfoSync() : null;
+const envVersion = (acc && acc.miniProgram && acc.miniProgram.envVersion) || 'release';
+const setShare = qr => {
+if (qr && qr.hasCommittedWeek && canShare()) page._posterShare = {profileId: qr.profileId, authorName: qr.authorName || '小口袋', start, scope};
+};
+const finishCard = async () => {
+const img = await renderShareCard(page, input, guard).catch(() => '');
+if (img) { try { guard(); page._posterShareImage = img; } catch (_) { remove(img); } }
+};
+const cached = getCachedQr(scope, start, envVersion);
+if (cached) {
+setShare(cached);
+const posterPath = await render(page, {...input, codePath: cached.codePath, envVersion}, guard);
+guard();
+page.setData({posterPath, posterLoading: false, posterCanShare: Boolean(page._posterShare)});
+await finishCard();
+if (!page._posterShare) {
+Promise.resolve().then(() => fetchCode(start, envVersion)).then(code => {
+guard(); setShare(code);
+if (page._posterShare) page.setData({posterCanShare: true});
+}).catch(() => {});
+}
+return;
+}
+const qrTask = Promise.resolve().then(async () => {
+const code = await fetchCode(start, envVersion);
+return code && code.codeURL ? await resolveQr(scope, start, envVersion, code) : null;
+}).catch(() => null);
+const quick = await Promise.race([qrTask.then(v => ({done: true, v})), new Promise(r => setTimeout(() => r({done: false}), 100))]);
+guard();
+if (quick.done) {
+const qr = quick.v;
+try {
+setShare(qr);
+const qrOpts = qr ? (qr.codePath ? {codePath: qr.codePath, envVersion} : (qr.codeURL ? {codeURL: qr.codeURL, envVersion} : {})) : {};
+const posterPath = await render(page, {...input, ...qrOpts}, guard);
+guard();
+page.setData({posterPath, posterLoading: false, posterCanShare: Boolean(page._posterShare)});
+await finishCard();
+} finally { if (qr && qr.codePath && !qr.cached) remove(qr.codePath); }
+return;
+}
+const firstPath = await render(page, input, guard);
+guard();
+page.setData({posterPath: firstPath, posterLoading: false, posterCanShare: false});
+await finishCard();
+page._qrUpgradeTask = qrTask.then(async qr => {
+if (!qr || (!qr.codePath && !qr.codeURL)) return;
+try {
+guard(); setShare(qr);
+const upgraded = await render(page, {...input, ...(qr.codePath ? {codePath: qr.codePath} : {codeURL: qr.codeURL}), envVersion}, guard);
+try { guard(); } catch (e) { remove(upgraded); throw e; }
+const prev = page.data.posterPath;
+page.setData({posterPath: upgraded, posterCanShare: Boolean(page._posterShare)});
+if (prev && prev !== upgraded) remove(prev);
+} catch (_) {}
+finally { if (qr.codePath && !qr.cached) remove(qr.codePath); }
+}).finally(() => { if (request === page._posterRequest) page._qrUpgradeTask = null; });
+}
+module.exports = {CANVAS_ID, WIDTH, CARD_HEIGHT, MAX_DEST_HEIGHT, wrapDishes, buildWeekPosterData, computeLayout, getCachedQr, resolveQr, render, renderShareCard, openPagePoster, remove};

@@ -459,8 +459,9 @@ async function getWeekMealPlanShareLink(start) {
 async function getWeekShareCode(start, envVersion) {
   if (!validPlanDate(start)) fail('餐单日期不正确，请重新打开。', 'INVALID_INPUT');
   if (!['develop', 'trial', 'release'].includes(envVersion)) fail('暂时无法确认小程序版本，请重试。', 'INVALID_INPUT');
-  const owner = await ready();
-  const result = await mutate('weekShareCode', {start, envVersion}, owner);
+  const info = store.getSyncInfo();
+  const owner = (!info.dirty && info.owner && !info.blocked) ? await readyIdentity(true) : await ready();
+  const result = await request('weekShareCode', {start, envVersion}, owner);
   assertOwner(owner);
   if (!object(result) || typeof result.codeURL !== 'string' || !/^https:\/\//.test(result.codeURL) ||
     typeof result.profileId !== 'string' || !/^[a-f0-9]{32}$/.test(result.profileId)) {

@@ -44,7 +44,7 @@ const cleanCustomDishes = plan => Array.isArray(plan && plan.customDishes)
   ? plan.customDishes.filter(item => typeof item === 'string' && item.trim() && item.trim().length <= 40 && !/[\u0000-\u001f\u007f]/.test(item)).map(item => item.trim())
   : [];
 
-function createMealPlans({cloud, get, profile, profileIdFor, recipeIdFor, isPublished, renderRecipe, committedSnapshot,
+function createMealPlans({cloud, get, collection, profile, profileIdFor, recipeIdFor, isPublished, renderRecipe, committedSnapshot,
   activeRecipe, scopeKey, isProfileId, pageOffset, reject, assertCommitted, ensureProfile,
   unique, codeExtension, rejectCodeUnavailable, photoTTL = 300}) {
   return async function handle(event, {owner, env, isBuiltin, assertScope, expectedScope, renderProfile}) {
@@ -62,6 +62,29 @@ function createMealPlans({cloud, get, profile, profileIdFor, recipeIdFor, isPubl
       const author = await ensureProfile(owner, account);
       if (!author) reject('这个主页暂时不可用。', 'NOT_FOUND');
 
+      const cacheKey = hasCommittedWeek ? `${event.envVersion}_${event.start}` : '';
+      const cachedID = cacheKey && author.weekCodes && typeof author.weekCodes === 'object' ? author.weekCodes[cacheKey] : '';
+      if (typeof cachedID === 'string' && cachedID.startsWith(`cloud://${env}.`) &&
+        cachedID.includes(`/social/${author._id}/week-codes/${event.envVersion}/${event.start}-`)) {
+        try {
+          const cachedRes = await cloud.getTempFileURL({fileList: [{fileID: cachedID, maxAge: photoTTL}]});
+          const cachedFile = cachedRes && cachedRes.fileList && cachedRes.fileList[0];
+          if (cachedFile && cachedFile.fileID === cachedID && (cachedFile.status == null || cachedFile.status === 0) &&
+            typeof cachedFile.tempFileURL === 'string' && /^https:\/\//.test(cachedFile.tempFileURL)) {
+            await assertCommitted(owner, account, false);
+            return {
+              profileId: author._id,
+              authorName: author.name,
+              start: event.start,
+              end,
+              hasCommittedWeek,
+              envVersion: event.envVersion,
+              codeURL: cachedFile.tempFileURL
+            };
+          }
+        } catch (_) {}
+      }
+
       const generateCode = async (page, scene) => {
         const res = await cloud.openapi.wxacode.getUnlimited({
           scene,
@@ -78,6 +101,7 @@ function createMealPlans({cloud, get, profile, profileIdFor, recipeIdFor, isPubl
         return res;
       };
 
+      let usedFallbackPage = false;
       let generated;
       const primaryPage = hasCommittedWeek ? 'pages/public-meal-plan/index' : 'pages/profile/index';
       const primaryScene = hasCommittedWeek ? encodeWeekScene(author._id, event.start) : author._id;
@@ -86,6 +110,7 @@ function createMealPlans({cloud, get, profile, profileIdFor, recipeIdFor, isPubl
       } catch (firstError) {
         if (hasCommittedWeek && Number(firstError && firstError.errCode) === 41030) {
           try {
+            usedFallbackPage = true;
             generated = await generateCode('pages/profile/index', author._id);
           } catch (secondError) {
             rejectCodeUnavailable(secondError, event.envVersion);
@@ -119,6 +144,14 @@ function createMealPlans({cloud, get, profile, profileIdFor, recipeIdFor, isPubl
       if (!file || file.fileID !== fileID || (file.status != null && file.status !== 0) ||
         typeof file.tempFileURL !== 'string' || !/^https:\/\//.test(file.tempFileURL)) {
         reject('小程序码暂时无法读取，请稍后重试。', 'STORAGE_FAILED');
+      }
+      if (cacheKey && !usedFallbackPage && typeof collection === 'function') {
+        try {
+          const prevCodes = author.weekCodes && typeof author.weekCodes === 'object' ? author.weekCodes : {};
+          const entries = Object.entries(prevCodes).filter(([k, v]) => typeof v === 'string').slice(-15);
+          const nextWeekCodes = Object.fromEntries(entries.concat([[cacheKey, fileID]]));
+          await collection('profiles').doc(author._id).update({data: {weekCodes: nextWeekCodes}});
+        } catch (_) {}
       }
       await assertCommitted(owner, account, false);
       return {

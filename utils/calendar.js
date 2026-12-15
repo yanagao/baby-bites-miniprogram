@@ -49,7 +49,7 @@ function dayLabel(value) {
 function weeklyStats(logs, today) {
   const start = weekStart(today);
   const current = logs.filter(log => log.date >= start && log.date <= today);
-  return {logCount: current.length, triedCount: new Set(current.map(log => log.recipeId)).size};
+  return {logCount: current.length, triedCount: new Set(current.map(log => log.recipeId || ('custom:' + (log.customDish || '')))).size};
 }
 
 module.exports = {parseDate, formatDate, shiftDate, weekStart, weekDays, monthLabel, dayLabel, weeklyStats};

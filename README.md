@@ -1,8 +1,8 @@
 # 小口袋 · 微信小程序
 
-版本 1.9.0。原生微信小程序，采用 JavaScript、WXML、WXSS 和腾讯 **TDesign MiniProgram 1.17.0**。正式 AppID：`wxc6c61fbebebe3340`；云环境：`cloud1-5gxmasdl05652531`。交付文件包含按需生成的 `miniprogram_npm/tdesign-miniprogram/`，首次导入无需安装 npm 依赖或重新构建。
+版本 1.9.1。原生微信小程序，采用 JavaScript、WXML、WXSS 和腾讯 **TDesign MiniProgram 1.17.0**。正式 AppID：`wxc6c61fbebebe3340`；云环境：`cloud1-5gxmasdl05652531`。交付文件包含按需生成的 `miniprogram_npm/tdesign-miniprogram/`，首次导入无需安装 npm 依赖或重新构建。
 
-**一周多菜食谱、免建菜谱填菜名与长图分享（1.9.0）**：每餐支持安排最多 6 道菜（食谱库菜谱与免建菜谱的简单菜名可自由混搭），已填的简单菜名支持一键「补充菜谱」并自动将所有对应餐次升级关联至正式菜谱；支持「分享本周」微信卡片回跳小程序公开整周食谱页，并支持生成底部带真实小程序码的一周食谱长图，长按识别即可回到小程序查看整周食谱与菜谱做法。配套云函数 `babyBitesSync`、`babyBitesSocial`、`babyBitesAnalysis` 均已更新部署为 Active，无需新增数据库集合或索引。
+**一周多菜食谱、免建菜谱填菜名与长图极速生成（1.9.1）**：每餐支持安排最多 6 道菜（食谱库菜谱与免建菜谱的简单菜名可自由混搭），直接填写的简单菜名支持标记「已做」并记录宝宝吃了多少、喜不喜欢与备注，也支持后续一键「补充菜谱」自动将餐单与历史用餐记录一并升级关联至正式菜谱；支持「分享本周食谱」一键转发带 5:4 整周食谱封面的微信卡片回跳小程序，并支持保存底部带真实小程序码的一周食谱长图。1.9.1 优化长图加载速度：云端与本机双层持久化缓存每周小程序码、免重复全量同步、首屏本地无阻塞秒出（后台静默补码）并采用高画质 JPG 极速编码。配套云函数 `babyBitesSync`、`babyBitesSocial`、`babyBitesAnalysis` 均已更新部署为 Active，无需新增数据库集合或索引。
 
 **外部 AI 只读授权**。在「我的 → 设置 → 外部 AI 授权」可分别复制 MCP 地址、OpenAPI 地址、授权密钥和 HTTP 调用配置。密钥有效期为 7 天，可随时撤销。外部 AI 可读取授权范围内已同步的月龄、过敏食物和用餐记录。部署详情见[接口说明](cloudfunctions/babyBitesAnalysis/README.md)和 [OpenAPI 定义](cloudfunctions/babyBitesAnalysis/openapi.json)。
 

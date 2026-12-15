@@ -154,8 +154,11 @@ function validateSnapshot(content, {env, owner, now = Date.now(), photoAllowed, 
   }
   const logIds = new Set();
   data.logs.forEach(log => {
-    if (!keys(log, ['id', 'recipeId', 'rating', 'date', 'portion', 'note', 'createdAt', 'updatedAt', 'recordedBy', 'meal']) ||
-      !nonempty(log.id, 100) || logIds.has(log.id) || !recipeIds.has(log.recipeId) ||
+    const validTarget = log && (log.customDish === undefined
+      ? recipeIds.has(log.recipeId)
+      : (hasMealPlans && log.recipeId === '' && nonempty(log.customDish, 40) && !/\u007f/.test(log.customDish) && log.customDish === log.customDish.trim()));
+    if (!keys(log, ['id', 'recipeId', 'customDish', 'rating', 'date', 'portion', 'note', 'createdAt', 'updatedAt', 'recordedBy', 'meal']) ||
+      !nonempty(log.id, 100) || logIds.has(log.id) || !validTarget ||
       !validRecorder(log.recordedBy) ||
       !(hasMealPlans ? [0, 1, 2, 3] : [1, 2, 3]).includes(log.rating) || !validDate(log.date, now) ||
       log.meal !== undefined && (!hasMealPlans || !MEALS.includes(log.meal)) ||

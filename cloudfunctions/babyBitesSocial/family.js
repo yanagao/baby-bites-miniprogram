@@ -357,7 +357,7 @@ function createFamily({cloud, db, now = Date.now, random = size => crypto.random
         // Return a canonical winner so an older backup cannot block unrelated
         // edits forever. A deletion covering both candidates wins outright.
         const existingVersion = Math.max(generation(existing), existing.updatedAt || 0);
-        if (!recipeIds.has(existing.recipeId)) {
+        if (!existing.customDish && !recipeIds.has(existing.recipeId)) {
           const updatedAt = Math.max(deletion ? deletion.updatedAt : 0, existingVersion);
           if ((log.updatedAt || log.createdAt || 0) <= (deletion ? deletion.updatedAt : 0) || updatedAt === Number.MAX_SAFE_INTEGER) discardedLogs.add(log.id);
           else {

@@ -544,7 +544,7 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
 
   const feedback = createFeedback({cloud, db, get, write, collection, profile, isPublished, profileIdFor,
     defaultProfileName, committedSnapshot, activeRecipe, assertCommitted, publicInventory, now, unique});
-  const mealPlans = createMealPlans({cloud, get, profile, profileIdFor, recipeIdFor, isPublished, renderRecipe,
+  const mealPlans = createMealPlans({cloud, get, collection, profile, profileIdFor, recipeIdFor, isPublished, renderRecipe,
     committedSnapshot, activeRecipe, scopeKey, isProfileId, pageOffset, reject, unique, codeExtension,
     rejectCodeUnavailable, photoTTL: PHOTO_TTL,
     assertCommitted: (owner, account, readOnly) => assertCommitted(readOnly ? readOnlyDatabase : db, owner, account),

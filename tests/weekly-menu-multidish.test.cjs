@@ -710,3 +710,122 @@ test('weekly meal plan sharing, weekShareCode QR scene, and public-meal-plan jum
   recPage.closeWeekPoster();
   assert.deepEqual(unlinkedPaths, ['/tmp/week-poster-full.png', '/tmp/week-share-card.jpg']);
 });
+
+test('custom dishes support 已做 completion with portion & rating, editing in record-editor, sync/analysis validation, and seamless log upgrade on 补充菜谱', async () => {
+  const storage = new Map();
+  const navs = [];
+  const wx = {
+    getStorageSync: k => clone(storage.get(k)),
+    setStorageSync: (k, v) => storage.set(k, clone(v)),
+    navigateTo(opts) { navs.push(opts.url); },
+    setNavigationBarTitle() {},
+    navigateBack() {},
+    showToast() {},
+    enableAlertBeforeUnload() {},
+    disableAlertBeforeUnload(o) { if (o && o.complete) o.complete(); }
+  };
+  const storeFile = path.join(root, 'utils/store.js');
+  const mod = {exports: {}};
+  vm.runInNewContext(fs.readFileSync(storeFile, 'utf8'), {wx, module: mod, require: createRequire(storeFile)});
+  const store = mod.exports;
+  store.bindAccount(OWNER);
+
+  const today = selectors.today();
+  // 1. Plan a meal with two custom dishes ("水煮蛋", "蒸红薯")
+  store.saveMealPlans([{date: today, meal: 'breakfast', customDishes: ['水煮蛋', '蒸红薯']}]);
+
+  // 2. Open records page and tap 已做 on "水煮蛋", recording portion "吃了大半" and rating 3
+  let recDef;
+  vm.runInNewContext(fs.readFileSync(path.join(root, 'pages/records/index.js'), 'utf8'), {
+    wx, Page(v) { recDef = v; },
+    require(name) {
+      if (name.endsWith('/store')) return store;
+      if (name.endsWith('/selectors')) return selectors;
+      if (name.endsWith('/calendar')) return calendar;
+      if (name.endsWith('/meal-plans')) return mealPlans;
+      if (name.endsWith('/tab-bar')) return {syncTabBar() {}};
+      throw Error(name);
+    }
+  });
+  const recPage = {...recDef, data: clone(recDef.data), setData(p) { Object.assign(this.data, clone(p)); }};
+  recPage.onLoad(); recPage.onShow();
+  const scope = recPage.data.scope;
+  const eggCard = recPage.data.rows[0].cards[0];
+  assert.equal(eggCard.isCustom, true);
+  assert.equal(eggCard.customName, '水煮蛋');
+  assert.equal(eggCard.log, null);
+
+  recPage.openCompletion(tap({id: eggCard.planId, custom: '水煮蛋', scope}));
+  assert.equal(recPage.data.completeVisible, true);
+  assert.equal(recPage.data.completion.isCustom, true);
+  assert.equal(recPage.data.completion.customName, '水煮蛋');
+  recPage.rateCompletion(tap({value: 3}));
+  recPage.portionCompletion(tap({value: '吃了大半'}));
+  recPage.completeMeal();
+
+  assert.equal(recPage.data.completeVisible, false);
+  const doneEggCard = recPage.data.rows[0].cards[0];
+  assert.ok(doneEggCard.log, 'custom dish card now carries completed meal log');
+  assert.equal(doneEggCard.log.portion, '吃了大半');
+  assert.equal(doneEggCard.log.rating, 3);
+  assert.equal(recPage.data.rows[0].cards[1].log, null, 'sibling custom dish remains pending');
+
+  // Cannot remove a completed custom dish without deleting its log first
+  assert.throws(() => store.saveMealPlans([{date: today, meal: 'breakfast', customDishes: ['蒸红薯']}]), /已有用餐记录/);
+
+  // 3. Edit the custom dish log in record-editor (change portion to "全部吃完" and add note)
+  recPage.editLog(tap({id: doneEggCard.log.id, scope}));
+  assert.ok(navs[0].includes('/pages/record-editor/index?logId='));
+  let recEdDef;
+  const recEdFile = path.join(root, 'pages/record-editor/index.js');
+  vm.runInNewContext(fs.readFileSync(recEdFile, 'utf8'), {
+    wx, Page(v) { recEdDef = v; },
+    getCurrentPages: () => [{}, {}],
+    require(name) {
+      if (name.endsWith('/store')) return store;
+      return createRequire(recEdFile)(name);
+    }
+  });
+  const recEdPage = {...recEdDef, data: clone(recEdDef.data), setData(p) { Object.assign(this.data, clone(p)); }};
+  recEdPage.onLoad({logId: doneEggCard.log.id});
+  assert.equal(recEdPage.data.editing, true);
+  assert.equal(recEdPage.data.recipe.isCustom, true);
+  assert.equal(recEdPage.data.recipe.name, '水煮蛋');
+  assert.equal(recEdPage.data.portionIndex, 3, '吃了大半 maps cleanly to portion index 3');
+  recEdPage.tapPortion(tap({value: 4})); // 全部吃完
+  recEdPage.note({detail: {value: '蛋白蛋黄都吃完了'}});
+  recEdPage.save();
+
+  const updatedLog = store.getLog(doneEggCard.log.id);
+  assert.equal(updatedLog.customDish, '水煮蛋');
+  assert.equal(updatedLog.portion, '全部吃完');
+  assert.equal(updatedLog.note, '蛋白蛋黄都吃完了');
+
+  // 4. Verify sync merge + all 3 cloud validators + analysis feeding-data builder accept custom dish logs!
+  const snap = store.getSyncSnapshot();
+  const merged = mergeSnapshots(snap, snap);
+  assert.equal(merged.data.logs.length, 1);
+  assert.equal(merged.data.logs[0].customDish, '水煮蛋');
+
+  const rawBuf = Buffer.from(JSON.stringify(snap), 'utf8');
+  const syncVal = require('../cloudfunctions/babyBitesSync/validate').validateSnapshot;
+  const socialVal = require('../cloudfunctions/babyBitesSocial/private-snapshot').validateSnapshot;
+  const analysisVal = require('../cloudfunctions/babyBitesAnalysis/validate').validateSnapshot;
+  const {buildFeedingData} = require('../cloudfunctions/babyBitesAnalysis/data');
+  for (const fn of [syncVal, socialVal, analysisVal]) {
+    const res = fn(rawBuf, OWNER, 'env-test', Date.now());
+    assert.equal(res.data.logs[0].customDish, '水煮蛋');
+  }
+  const feeding = buildFeedingData(snap, {now: Date.now(), source: {revision: 1, updatedAt: Date.now()}, query: {days: 7}});
+  assert.equal(feeding.records.length, 1);
+  assert.equal(feeding.records[0].recipe.name, '水煮蛋');
+  assert.equal(feeding.records[0].portion, '全部吃完');
+
+  // 5. Later 补充菜谱 for "水煮蛋" automatically upgrades BOTH mealPlans AND the historical log to the new recipeId!
+  const starter = require('../data/recipes')[0];
+  const promotedId = store.saveRecipe({...clone(starter), id: undefined, name: '水煮蛋', isExample: false}, 0, {linkCustomDish: '水煮蛋'});
+  const upgradedLog = store.getLog(doneEggCard.log.id);
+  assert.equal(upgradedLog.recipeId, promotedId);
+  assert.equal(upgradedLog.customDish, undefined);
+  assert.equal(upgradedLog.portion, '全部吃完');
+});
