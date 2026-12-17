@@ -20,7 +20,7 @@ const MAX_PHOTO_BYTES = 2 * 1024 * 1024;
 const PHOTO_TTL = 300;
 const MAX_PAGE_BYTES = 800 * 1024;
 const DISCOVERY_SCAN_SIZE = 60;
-const DISCOVERY_CONCURRENCY = 5;
+const SIGN_BATCH_SIZE = 50;
 const PUBLICATION_BATCH_SIZE = 8;
 const PUBLICATION_POLICY_VERSION = 3;
 const CODE_MAX_BYTES = 512 * 1024;
@@ -144,6 +144,55 @@ function photoExtension(bytes) {
   reject('照片格式暂不支持，请使用 JPG、PNG 或 WebP。', 'INVALID_PHOTO');
 }
 
+function createPhotoSigner(cloud) {
+  // Coalesce concurrent photo URL signings within a single request into one
+  // Cloud Storage batch call (up to 50 files per batch), never across requests.
+  const pending = new Map();
+  let queue = [];
+  let scheduled = false;
+  function flush() {
+    scheduled = false;
+    const items = queue;
+    queue = [];
+    for (let index = 0; index < items.length; index += SIGN_BATCH_SIZE) {
+      const batch = items.slice(index, index + SIGN_BATCH_SIZE);
+      Promise.resolve().then(() => cloud.getTempFileURL({
+        fileList: batch.map(item => ({fileID: item.fileID, maxAge: PHOTO_TTL}))
+      })).then(response => {
+        const files = new Map();
+        for (const file of (response && Array.isArray(response.fileList) ? response.fileList : [])) {
+          if (file && typeof file.fileID === 'string') files.set(file.fileID, file);
+        }
+        for (const item of batch) {
+          const file = files.get(item.fileID);
+          if (!file || (file.status != null && file.status !== 0) ||
+            typeof file.tempFileURL !== 'string' || !/^https:\/\//.test(file.tempFileURL)) {
+            item.fail();
+          } else item.resolve(file.tempFileURL);
+        }
+      }, error => {
+        for (const item of batch) item.onReject(error);
+      });
+    }
+  }
+  return fileID => {
+    if (!pending.has(fileID)) {
+      pending.set(fileID, new Promise((resolve, onReject) => {
+        queue.push({
+          fileID,
+          resolve,
+          onReject,
+          fail: () => { try { reject('公开照片暂时无法读取，请稍后重试。', 'STORAGE_FAILED'); } catch (error) { onReject(error); } }
+        });
+        if (!scheduled) {
+          scheduled = true;
+          Promise.resolve().then(flush);
+        }
+      }));
+    }
+    return pending.get(fileID);
+  };
+}
 function socialPhoto(fileID, env, profileId, recipeId) {
   if (typeof fileID !== 'string' || fileID.length > 2000) return false;
   const match = /^cloud:\/\/([A-Za-z0-9_-]+)\.([A-Za-z0-9._-]+)\/(.+)$/.exec(fileID);
@@ -237,10 +286,13 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
     return check;
   }
 
-  async function renderRecipe(recipe, env, knownAuthor, isBuiltin = builtinChecker(), avatarURLFor) {
+  async function renderRecipe(recipe, env, knownAuthor, isBuiltin = builtinChecker(), avatarURLFor, options = {}) {
     const author = knownAuthor || await profile(recipe && recipe.profileId);
     if (!isPublished(recipe, author) || await isBuiltin(recipe)) return null;
     const ageGroups = normalizeAgeGroups(recipe.ageGroups);
+    if (recipe.photoFileID && !socialPhoto(recipe.photoFileID, env, author._id, recipe._id)) {
+      reject('公开照片暂时不可用。', 'INVALID_PHOTO');
+    }
     // Only explicit whitelisted recipe fields leave the function. Private notes,
     // source IDs, account identifiers, favourites and meal logs never do.
     const result = {
@@ -254,26 +306,32 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
     if (recipe.source) result.source = {
       profileId: recipe.source.profileId, recipeId: recipe.source.recipeId, authorName: recipe.source.authorName
     };
-    const authorAvatarURL = avatarURLFor && await avatarURLFor(author);
-    if (authorAvatarURL) result.authorAvatarURL = authorAvatarURL;
-    if (recipe.photoFileID) {
-      if (!socialPhoto(recipe.photoFileID, env, author._id, recipe._id)) reject('公开照片暂时不可用。', 'INVALID_PHOTO');
-      const response = await cloud.getTempFileURL({fileList: [{fileID: recipe.photoFileID, maxAge: PHOTO_TTL}]});
-      const file = response && response.fileList && response.fileList[0];
-      if (!file || file.fileID !== recipe.photoFileID || (file.status != null && file.status !== 0) ||
-        typeof file.tempFileURL !== 'string' || !/^https:\/\//.test(file.tempFileURL)) {
-        reject('公开照片暂时无法读取，请稍后重试。', 'STORAGE_FAILED');
-      }
-      result.photoURL = file.tempFileURL;
+    const willSignAvatar = Boolean(avatarURLFor && author && author.avatarFileID);
+    const willSignPhoto = Boolean(recipe.photoFileID);
+    if (willSignAvatar || willSignPhoto) {
+      const signPhoto = options.signPhoto || createPhotoSigner(cloud);
+      const [authorAvatarURL, photoURL] = await Promise.all([
+        willSignAvatar ? avatarURLFor(author) : '',
+        willSignPhoto ? signPhoto(recipe.photoFileID) : ''
+      ]);
+      if (authorAvatarURL) result.authorAvatarURL = authorAvatarURL;
+      if (photoURL) result.photoURL = photoURL;
+    } else if (avatarURLFor) {
+      const authorAvatarURL = await avatarURLFor(author);
+      if (authorAvatarURL) result.authorAvatarURL = authorAvatarURL;
     }
     // A withdrawal while a signed URL was being prepared must not return the
-    // recipe. Previously issued links expire after PHOTO_TTL seconds.
-    const latest = await get('recipes', recipe._id);
-    if (!isPublished(latest, author) || latest.generation !== recipe.generation || await isBuiltin(latest)) return null;
+    // recipe. Previously issued links expire after PHOTO_TTL seconds. Skip a
+    // second read only when the caller just fetched the full document and no
+    // async signing or source-chain read ran afterwards.
+    if (!options.freshRead || willSignPhoto || willSignAvatar || Boolean(recipe.source)) {
+      const latest = await get('recipes', recipe._id);
+      if (!isPublished(latest, author) || latest.generation !== recipe.generation || await isBuiltin(latest)) return null;
+    }
     return result;
   }
 
-  async function renderPage(records, env, knownAuthors = [], isBuiltin = builtinChecker(), avatarURLFor) {
+  async function renderPage(records, env, knownAuthors = [], isBuiltin = builtinChecker(), avatarURLFor, signPhoto) {
     // Reuse validated authors only inside this request; account and publication
     // permissions are still read afresh on the next request.
     const authorCache = new Map(knownAuthors);
@@ -281,7 +339,7 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
       authorCache.set(id, await profile(id));
     }));
     const results = await Promise.all(records.map(item => authorCache.get(item.profileId) ?
-      renderRecipe(item, env, authorCache.get(item.profileId), isBuiltin, avatarURLFor) : null));
+      renderRecipe(item, env, authorCache.get(item.profileId), isBuiltin, avatarURLFor, {signPhoto}) : null));
     const recipes = [];
     let bytes = 0;
     let consumed = 0;
@@ -573,6 +631,7 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
       const today = todayString(now());
       const isBuiltin = builtinChecker();
       const avatarURLFor = createAvatarReader(cloud, ENV);
+      const signPhoto = createPhotoSigner(cloud);
       const renderProfile = async (record, includeBirthDate = false) => {
         const result = publicProfile(record, today, includeBirthDate);
         const avatarURL = await avatarURLFor(record);
@@ -581,9 +640,12 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
       };
       const scopedActions = ['mine', 'previewPublication', 'familyRecipeLink', 'publish', 'updatePublished', 'unpublish', 'syncPublications',
         'follow', 'shareCode', 'recordSave', 'addCooksnap', 'deleteCooksnap', 'shareMealPlan', 'shareWeekMealPlan', 'weekShareCode'];
-      const scopeDatabase = ['profileMealPlans', 'mealPlan', 'weekMealPlan'].includes(event.action) ? readOnlyDatabase : db;
+      const readOnlyActions = ['profileMealPlans', 'mealPlan', 'weekMealPlan', 'discover', 'feed', 'recipe', 'profile', 'profileSummary', 'following', 'followers'];
+      const scopeDatabase = readOnlyActions.includes(event.action) ? readOnlyDatabase : db;
+      const deferredScopeActions = ['discover', 'feed'];
+      const needScope = (event.expectedScope !== undefined && !['updateProfile', 'checkProfile'].includes(event.action)) || scopedActions.includes(event.action);
       let scopeState;
-      if ((event.expectedScope !== undefined && !['updateProfile', 'checkProfile'].includes(event.action)) || scopedActions.includes(event.action)) {
+      if (needScope && !deferredScopeActions.includes(event.action)) {
         scopeState = await families.resolve(owner, ENV, scopeDatabase);
         families.expect(event, scopeState, false);
       }
@@ -957,7 +1019,7 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
         const [rendered, authorFollows, ownFollows, followerCount, publishedCount] = await Promise.all([
           collection('recipes').where({profileId: author._id, published: true})
             .orderBy('sortKey', 'asc').skip(offset).limit(PAGE_SIZE + 1).get().then(async ({data: records}) => ({
-              records, page: await renderPage(records.slice(0, PAGE_SIZE), ENV, [[author._id, author]], isBuiltin, avatarURLFor)
+              records, page: await renderPage(records.slice(0, PAGE_SIZE), ENV, [[author._id, author]], isBuiltin, avatarURLFor, signPhoto)
             })),
           get('follows', author.owner),
           author.owner === owner ? null : get('follows', owner),
@@ -982,7 +1044,7 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
         const record = await get('recipes', event.recipeId);
         const author = record && await profile(record.profileId);
         if (!isPublished(record, author)) reject('这道菜谱已取消公开或不存在。', 'NOT_FOUND');
-        const recipe = await renderRecipe(record, ENV, author, isBuiltin, avatarURLFor);
+        const recipe = await renderRecipe(record, ENV, author, isBuiltin, avatarURLFor, {signPhoto});
         if (!recipe) reject('这道菜谱已取消公开或不存在。', 'NOT_FOUND');
         return {recipe, author: await renderProfile(author)};
       }
@@ -992,7 +1054,15 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
         if (typeof cursor !== 'string' || (cursor && !/^\d{13}-[a-f0-9]{64}$/.test(cursor))) {
           reject('分页位置不正确。', 'INVALID_REQUEST');
         }
-        const ids = followingIds(await get('follows', owner));
+        const [resolvedScope, followsRecord] = await Promise.all([
+          needScope ? families.resolve(owner, ENV, scopeDatabase) : null,
+          get('follows', owner)
+        ]);
+        if (needScope) {
+          scopeState = resolvedScope;
+          families.expect(event, scopeState, false);
+        }
+        const ids = followingIds(followsRecord);
         const batches = [];
         for (let index = 0; index < ids.length; index += 20) {
           const condition = {profileId: db.command.in(ids.slice(index, index + 20)), published: true};
@@ -1001,7 +1071,7 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
         }
         const records = (await Promise.all(batches)).flatMap(result => result.data)
           .sort((a, b) => a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0);
-        const page = await renderPage(records.slice(0, PAGE_SIZE), ENV, [], isBuiltin, avatarURLFor);
+        const page = await renderPage(records.slice(0, PAGE_SIZE), ENV, [], isBuiltin, avatarURLFor, signPhoto);
         return {recipes: page.recipes,
           nextCursor: records.length > page.consumed ? records[page.consumed - 1].sortKey : null};
       }
@@ -1014,48 +1084,110 @@ function createHandler({cloud, now = Date.now, unique = () => crypto.randomBytes
         // Search a bounded window of the public index. Literal matching avoids
         // unindexed database regex scans and cannot read private snapshots.
         const scanSize = search ? DISCOVERY_SCAN_SIZE : PAGE_SIZE;
-        const records = (await collection('recipes').where(condition).orderBy('sortKey', 'asc')
-          .field({_id: true, profileId: true, owner: true, sourceRecipeId: true, published: true,
-            sortKey: true, name: true, ingredients: true})
-          .limit(scanSize + 1).get()).data;
+        const [resolvedScope, indexResult] = await Promise.all([
+          needScope ? families.resolve(owner, ENV, scopeDatabase) : null,
+          collection('recipes').where(condition).orderBy('sortKey', 'asc')
+            .field({_id: true, profileId: true, owner: true, sourceRecipeId: true, published: true,
+              sortKey: true, name: true, ingredients: true, isExample: true, builtin: true})
+            .limit(scanSize + 1).get()
+        ]);
+        if (needScope) {
+          scopeState = resolvedScope;
+          families.expect(event, scopeState, false);
+        }
+        const records = indexResult.data;
         const candidates = records.slice(0, scanSize);
         const authors = new Map();
-        const profiles = Array.from(new Set(candidates.map(item => item.profileId).filter(isProfileId)));
-        await Promise.all(profiles.map(async id => { authors.set(id, await profile(id)); }));
+        const loadAuthors = ids => Promise.all(Array.from(new Set(ids.filter(id => isProfileId(id) && !authors.has(id))))
+          .map(async id => { authors.set(id, await profile(id)); }));
         const recipes = [];
         let consumed = 0;
         let bytes = 0;
-        // Fetch at most five candidates ahead. Consume completed results in
-        // index order so a byte-limited page never skips a prefetched recipe.
-        discovery: for (let start = 0; start < candidates.length; start += DISCOVERY_CONCURRENCY) {
-          const batch = await Promise.all(candidates.slice(start, start + DISCOVERY_CONCURRENCY).map(async item => {
+        if (!search) {
+          // Default recommended / latest list & loadMore: overlap author reads
+          // and full recipe reads in one round-trip, then batch-sign photos.
+          const preloadable = [];
+          for (const item of candidates) {
+            if (!SORT_KEY_PATTERN.test(item.sortKey || '') || item.sortKey.slice(14) !== item._id) break;
+            if (isProfileId(item.profileId) && item.published === true && isRecipeId(item._id) &&
+              !item.isExample && !item.builtin && !isBuiltinRecipeId(item.sourceRecipeId)) {
+              preloadable.push(item);
+            }
+          }
+          const details = new Map();
+          await Promise.all([
+            loadAuthors(candidates.map(item => item.profileId)),
+            Promise.all(preloadable.map(async item => { details.set(item._id, await get('recipes', item._id)); }))
+          ]);
+          const entries = await Promise.all(candidates.map(async item => {
             try {
               if (!SORT_KEY_PATTERN.test(item.sortKey || '') || item.sortKey.slice(14) !== item._id) {
                 throw new Error('Invalid public index');
               }
               const author = authors.get(item.profileId);
               let result = null;
-              if (isPublished(item, author) && matchesSearch(item, author, search)) {
-                const latest = await get('recipes', item._id);
-                if (latest && latest.sortKey === item.sortKey && matchesSearch(latest, author, search)) {
-                  result = await renderRecipe(latest, ENV, author, isBuiltin, avatarURLFor);
+              if (isPublished(item, author)) {
+                const latest = details.has(item._id) ? details.get(item._id) : await get('recipes', item._id);
+                if (latest && latest.sortKey === item.sortKey) {
+                  result = await renderRecipe(latest, ENV, author, isBuiltin, avatarURLFor, {signPhoto, freshRead: true});
                 }
               }
               return {result};
             } catch (error) {
-              // Errors from speculative rows belong to the page that consumes
-              // them, just like the previous sequential scan.
               return {error};
             }
           }));
-          for (const entry of batch) {
+          for (const entry of entries) {
             if (Object.hasOwn(entry, 'error')) throw entry.error;
             const result = entry.result;
             const size = result ? Buffer.byteLength(JSON.stringify(result), 'utf8') + 1 : 0;
-            if (recipes.length && bytes + size > MAX_PAGE_BYTES) break discovery;
+            if (recipes.length && bytes + size > MAX_PAGE_BYTES) break;
             consumed += 1;
             if (result) { recipes.push(result); bytes += size; }
-            if (recipes.length >= PAGE_SIZE) break discovery;
+            if (recipes.length >= PAGE_SIZE) break;
+          }
+        } else {
+          await loadAuthors(candidates.map(item => item.profileId));
+          let nextIndex = 0;
+          discovery: while (nextIndex < candidates.length && recipes.length < PAGE_SIZE) {
+            const needed = PAGE_SIZE - recipes.length;
+            const wave = [];
+            let matched = 0;
+            while (nextIndex < candidates.length && matched < needed) {
+              const item = candidates[nextIndex++];
+              if (!SORT_KEY_PATTERN.test(item.sortKey || '') || item.sortKey.slice(14) !== item._id) {
+                wave.push({item, invalid: true});
+                break;
+              }
+              const author = authors.get(item.profileId);
+              const eligible = isPublished(item, author) && matchesSearch(item, author, search);
+              wave.push({item, author, eligible});
+              if (eligible) matched += 1;
+            }
+            const batch = await Promise.all(wave.map(async ({item, author, eligible, invalid}) => {
+              try {
+                if (invalid) throw new Error('Invalid public index');
+                let result = null;
+                if (eligible) {
+                  const latest = await get('recipes', item._id);
+                  if (latest && latest.sortKey === item.sortKey && matchesSearch(latest, author, search)) {
+                    result = await renderRecipe(latest, ENV, author, isBuiltin, avatarURLFor, {signPhoto, freshRead: true});
+                  }
+                }
+                return {result};
+              } catch (error) {
+                return {error};
+              }
+            }));
+            for (const entry of batch) {
+              if (Object.hasOwn(entry, 'error')) throw entry.error;
+              const result = entry.result;
+              const size = result ? Buffer.byteLength(JSON.stringify(result), 'utf8') + 1 : 0;
+              if (recipes.length && bytes + size > MAX_PAGE_BYTES) break discovery;
+              consumed += 1;
+              if (result) { recipes.push(result); bytes += size; }
+              if (recipes.length >= PAGE_SIZE) break discovery;
+            }
           }
         }
         return {recipes, nextCursor: records.length > consumed && consumed > 0 ?

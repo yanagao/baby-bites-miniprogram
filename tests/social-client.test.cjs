@@ -1958,3 +1958,53 @@ test('avatar upload retry metadata cannot cross an account or family ABA transit
     assert.equal(app.calls.filter(item => item.action === 'upload').length, 2);
   }
 });
+
+test('discover and feed read versions ignore private saves, cooksnaps and follow appropriately', async () => {
+  const app = setup();
+  app.hooks.request = args => {
+    if (args.data.action === 'discover' || args.data.action === 'feed') return {recipes: [publicRecipe()], nextCursor: null};
+    if (args.data.action === 'follow') return {following: true, followedBy: false};
+    if (args.data.action === 'recordSave') return {recorded: true};
+    if (args.data.action === 'recipe') return {recipe: publicRecipe()};
+  };
+  const firstDiscover = await app.social.getDiscover();
+  const firstFeed = await app.social.getFeed();
+  const discoverV0 = app.social.getDiscoverReadVersion();
+  const feedV0 = app.social.getFeedReadVersion();
+  assert.equal(app.social.getDiscoverReadVersion(firstDiscover), discoverV0);
+  assert.equal(app.social.getFeedReadVersion(firstFeed), feedV0);
+
+  // Private sync revision and saving another author's recipe do not advance discover or feed versions.
+  app.emitSync({owner: OWNER, revision: app.store.getSyncInfo().revision + 1});
+  await app.social.addToCookbook(PUBLIC_ID);
+  assert.equal(app.social.getDiscoverReadVersion(), discoverV0);
+  assert.equal(app.social.getFeedReadVersion(), feedV0);
+
+  // Following advances feedReadVersion, but not discoverReadVersion.
+  await app.social.setFollowing(PROFILE_ID, true);
+  assert.equal(app.social.getDiscoverReadVersion(), discoverV0);
+  assert.ok(app.social.getFeedReadVersion() > feedV0);
+
+  // Own publication updates advance both discoverReadVersion and feedReadVersion.
+  const feedV1 = app.social.getFeedReadVersion();
+  app.emitSync({owner: OWNER, publicationVersion: 1});
+  assert.ok(app.social.getDiscoverReadVersion() > discoverV0);
+  assert.ok(app.social.getFeedReadVersion() > feedV1);
+});
+
+test('paginated discover loadMore reuses server-verified scope identity without extra sync identity preflights', async () => {
+  const app = setup();
+  app.hooks.request = args => {
+    if (args.data.action === 'discover') {
+      return {recipes: [publicRecipe()], nextCursor: args.data.cursor ? args.data.cursor + '-next' : 'cursor-1'};
+    }
+  };
+  const page1 = await app.social.getDiscover();
+  app.advance(20000);
+  const page2 = await app.social.getDiscover({cursor: page1.nextCursor});
+  app.advance(20000);
+  const page3 = await app.social.getDiscover({cursor: page2.nextCursor});
+  assert.ok(page3.nextCursor);
+  assert.equal(app.calls.filter(item => item.action === 'identity').length, 1);
+  assert.equal(app.calls.filter(item => item.action === 'discover').length, 3);
+});

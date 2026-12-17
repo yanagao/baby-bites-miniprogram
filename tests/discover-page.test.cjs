@@ -197,15 +197,25 @@ test('unloaded pages ignore success and failures from pending reads', async t =>
   });
 });
 
-test('on-show refreshes signed photos and ignores failures from an older image', async () => {
+test('ordinary return keeps loaded list without redraws while explicit reload refreshes signed photos and ignores older image errors', async () => {
   let loads = 0;
   const {page, calls} = setup({getDiscover: async () => ({recipes: [{...recipe, photoURL: ++loads === 1 ? recipe.photoURL : 'https://example.test/refreshed'}], nextCursor: null})});
-  await page.onShow(); page.onReady(); await page.onShow();
-  assert.equal(loads, 2); assert.equal(calls.syncs, 3);
+  await page.onShow(); page.onReady();
+  page.openRecipe(tap(recipe.id));
+  const updatesBeforeReturn = calls.updates;
+  await page.onShow();
+  assert.equal(loads, 1); assert.equal(calls.syncs, 3);
+  assert.equal(calls.updates, updatesBeforeReturn);
+  await page.reload();
+  assert.equal(loads, 2);
   page.photoError({currentTarget: {dataset: {id: recipe.id, url: recipe.photoURL}}});
   assert.equal(page.data.recipes[0].photoURL, 'https://example.test/refreshed');
   page.photoError({currentTarget: {dataset: {id: recipe.id, url: 'https://example.test/refreshed'}}});
   assert.equal(page.data.recipes[0].photoURL, '');
+  const updatesAfterPhotoError = calls.updates;
+  await page.onShow();
+  assert.equal(page.data.recipes[0].photoURL, '');
+  assert.equal(calls.updates, updatesAfterPhotoError);
 });
 
 test('first-load failures offer retry and pull-down stops after either result', async () => {
@@ -220,20 +230,91 @@ test('first-load failures offer retry and pull-down stops after either result', 
   await page.onPullDownRefresh(); assert.equal(calls.refreshStops, 2);
 });
 
-test('returning to discovery keeps loaded pages until expiry or a social write changes the version', async () => {
+test('returning to discovery keeps loaded pages across long visits until a relevant write or manual refresh', async () => {
   let version = 1; const queries = [];
-  const {page, changeOwner} = setup({getReadVersion: () => version, getDiscover: async options => {
+  const {page, calls, changeOwner} = setup({getReadVersion: () => version, getDiscover: async options => {
     queries.push({...options}); return {recipes: [options.cursor ? second : recipe], nextCursor: options.cursor ? null : 'next'};
   }});
-  await page.onShow(); await page.loadMore(); await page.onShow();
-  assert.equal(queries.length, 2);
+  await page.onShow(); await page.loadMore();
+  page.openRecipe(tap(second.id));
+  const beforeReturn = clone(page.data), updates = calls.updates;
+  for (const elapsed of [0, 30001, 3600000, 86400000]) {
+    page._loadedAt -= elapsed;
+    await page.onShow();
+    assert.equal(queries.length, 2);
+    assert.equal(calls.updates, updates);
+    assert.deepEqual(page.data, beforeReturn);
+  }
   assert.deepEqual(page.data.recipes.map(item => item.id), [recipe.id, second.id]);
   assert.equal(page.data.loading, false); assert.equal(page.data.nextCursor, null);
   version++; await page.onShow(); assert.equal(queries.length, 3);
-  page._loadedAt -= 30001; await page.onShow(); assert.equal(queries.length, 4);
   changeOwner('owner-b', false); await page.onShow();
-  assert.equal(queries.length, 4); assert.equal(page.data.recipes.length, 0);
+  assert.equal(queries.length, 3); assert.equal(page.data.recipes.length, 0);
   assert.match(page.data.error, /账号已切换/);
+});
+
+test('recommended and latest tabs ignore unrelated follow or private-save invalidations while following tab refreshes on follow', async () => {
+  let globalVersion = 1, discoverVersion = 1, feedVersion = 1, discoverReads = 0, feedReads = 0;
+  const {page} = setup({
+    getReadVersion: () => globalVersion,
+    getDiscoverReadVersion: result => result ? result.discoverVersion : discoverVersion,
+    getFeedReadVersion: result => result ? result.feedVersion : feedVersion,
+    getDiscover: async () => { discoverReads++; return {recipes: [recipe], nextCursor: 'more', discoverVersion}; },
+    getFeed: async () => { feedReads++; return {recipes: [second], nextCursor: null, feedVersion}; }
+  });
+  await page.onShow();
+  assert.equal(page.data.tab, 'recommended');
+  assert.equal(discoverReads, 1);
+  // Simulate saving a recipe, posting a cooksnap, or following the author inside public-recipe.
+  globalVersion += 3;
+  feedVersion += 1;
+  await page.onShow();
+  assert.equal(discoverReads, 1);
+  assert.deepEqual(page.data.recipes.map(item => item.id), [recipe.id]);
+  assert.equal(page.data.nextCursor, 'more');
+
+  await page.changeTab(eventValue('following'));
+  assert.equal(feedReads, 1);
+  globalVersion += 2; // private sync / save receipt does not change following feed
+  await page.onShow();
+  assert.equal(feedReads, 1);
+  feedVersion += 1; // follow/unfollow changes following feed
+  await page.onShow();
+  assert.equal(feedReads, 2);
+
+  await page.changeTab(eventValue('recommended'));
+  assert.equal(discoverReads, 2);
+  discoverVersion += 1; // own publication/profile change invalidates discover
+  await page.onShow();
+  assert.equal(discoverReads, 3);
+});
+
+test('discovery records the returned result read version and shares in-flight loads and pull-down refreshes', async () => {
+  let discoverVersion = 1, reads = 0;
+  const first = deferred(), refreshGate = deferred();
+  const {page, calls} = setup({
+    getDiscoverReadVersion: result => result ? result.discoverVersion : discoverVersion,
+    getDiscover: () => ++reads === 1 ? first.promise : refreshGate.promise
+  });
+  const initial = page.onShow();
+  discoverVersion++; // identity/sync caught up before the read resolved
+  const revisit = page.onShow();
+  assert.equal(reads, 1);
+  assert.equal(initial, revisit);
+  first.resolve({recipes: [recipe], nextCursor: null, discoverVersion});
+  await Promise.all([initial, revisit]);
+  await page.onShow();
+  assert.equal(reads, 1);
+
+  const pullOne = page.onPullDownRefresh();
+  const pullTwo = page.onPullDownRefresh();
+  const showDuringPull = page.onShow();
+  assert.equal(pullOne, pullTwo);
+  assert.equal(reads, 2);
+  refreshGate.resolve({recipes: [second], nextCursor: null, discoverVersion});
+  await Promise.all([pullOne, showDuringPull]);
+  assert.equal(calls.refreshStops, 1);
+  assert.deepEqual(page.data.recipes.map(item => item.id), [second.id]);
 });
 
 test('discovery reload and pull-down bypass fresh data and do not stamp a mid-read invalidation as fresh', async () => {

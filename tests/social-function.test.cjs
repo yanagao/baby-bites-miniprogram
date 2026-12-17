@@ -275,48 +275,47 @@ test('profileSummary preserves authentication, account ownership and relationshi
   assert.equal(env.writes.length, 0);
 });
 
-test('discover signs at most five recipes concurrently and preserves index order despite reversed completion', async () => {
+test('discover batches recipe photo and avatar signing in one wave and preserves index order', async () => {
   const env = fakeEnvironment(), expected = [];
   for (let index = 0; index < 23; index++) {
-    const id = env.addPublished('alice', `r-${index}`, NOW - index);
+    const author = index % 2 === 0 ? 'alice' : 'charlie';
+    const id = env.addPublished(author, `r-${index}`, NOW - index);
     const record = env.table('recipes').get(id);
     record.photoFileID = cloudFile(`social/${record.profileId}/${id}/photo.jpg`);
     expected.push(id);
   }
-  let active = 0, peak = 0, waiting = [];
-  const completed = [];
-  const visitor = env.handler('bob', {getTempFileURL({fileList}) {
-    active += 1; peak = Math.max(peak, active);
-    return new Promise(resolve => {
-      waiting.push({resolve, fileList});
-      if (waiting.length === 5) {
-        const batch = waiting; waiting = [];
-        for (const item of batch.reverse()) {
-          completed.push(item.fileList[0].fileID);
-          active -= 1;
-          item.resolve({fileList: item.fileList.map(file => ({fileID: file.fileID, status: 0,
-            tempFileURL: 'https://signed.example.test/recipe'}))});
-        }
-      }
-    });
+  for (const author of ['alice', 'charlie']) {
+    const pid = profileIdFor(ownerFor(author));
+    env.table('profiles').get(pid).avatarFileID = cloudFile(`social/${pid}/avatars/avatar.png`);
+  }
+  const batches = [];
+  const visitor = env.handler('bob', {async getTempFileURL({fileList}) {
+    batches.push(fileList.map(item => item.fileID));
+    // Return fileList in reverse order to verify mapping by fileID rather than position.
+    return {fileList: fileList.slice().reverse().map(file => ({fileID: file.fileID, status: 0,
+      tempFileURL: `https://signed.example.test/${encodeURIComponent(file.fileID)}`}))};
   }});
-  const page = await visitor({action: 'discover'});
-  assert.equal(peak, 5);
-  assert.equal(active, 0);
-  assert.equal(completed.length, PAGE_SIZE);
-  assert.ok(completed[0].includes(expected[4]));
+  const page = await visitor({action: 'discover', expectedScope: {kind: 'personal', id: ownerFor('bob')}, protocolVersion: 2});
+  assert.equal(batches.length, 2, 'one batch for unique author avatars and one batch for all 20 recipe photos');
+  const photoBatch = batches.find(list => list.length === PAGE_SIZE);
+  const avatarBatch = batches.find(list => list.length === 2);
+  assert.ok(photoBatch);
+  assert.ok(avatarBatch);
   assert.deepEqual(page.recipes.map(item => item.id), expected.slice(0, PAGE_SIZE));
-  assert.equal(env.gets.filter(item => item.name === COLLECTIONS.profiles).length, 1);
+  assert.ok(page.recipes.every((item, idx) => item.photoURL.includes(encodeURIComponent(expected[idx])) && item.authorAvatarURL));
+  assert.equal(env.gets.filter(item => item.name === COLLECTIONS.profiles).length, 2);
   for (const id of expected.slice(0, PAGE_SIZE)) {
     assert.equal(env.gets.filter(item => item.name === COLLECTIONS.recipes && item.id === id).length, 2,
-      'each returned recipe still has a detail read and final publication recheck');
+      'each signed recipe has a detail read and final publication recheck');
   }
-  const next = await env.handler('bob')({action: 'discover', cursor: page.nextCursor});
+  batches.length = 0;
+  const next = await visitor({action: 'discover', cursor: page.nextCursor, expectedScope: {kind: 'personal', id: ownerFor('bob')}, protocolVersion: 2});
   assert.deepEqual(next.recipes.map(item => item.id), expected.slice(PAGE_SIZE));
   assert.equal(next.nextCursor, null);
+  assert.equal(batches.length, 2, 'loadMore page also batches all avatars and recipe photos');
 });
 
-test('discover byte-limited pages consume only returned rows and retry prefetched rows on the next page', async () => {
+test('discover byte-limited pages consume only returned rows, skip redundant rechecks for unsigned rows, and retry unreturned rows on the next page', async () => {
   const env = fakeEnvironment(), expected = [];
   for (let index = 0; index < 12; index++) {
     const id = env.addPublished('alice', `long-${index}`, NOW - index);
@@ -334,8 +333,8 @@ test('discover byte-limited pages consume only returned rows and retry prefetche
     if (cursor) assert.ok(cursor.endsWith(env.table('recipes').get(received.at(-1)).sortKey));
   } while (cursor);
   assert.deepEqual(received, expected);
-  assert.equal(env.gets.filter(item => item.name === COLLECTIONS.recipes && item.id === expected[4]).length, 4,
-    'the fifth prefetched recipe is fetched again and returned, never skipped');
+  assert.equal(env.gets.filter(item => item.name === COLLECTIONS.recipes && item.id === expected[4]).length, 2,
+    'unsigned recipe skips redundant post-sign recheck and is returned on the next page, never skipped');
 });
 
 test('discover reports a corrupt speculative row only on the page that reaches it', async () => {

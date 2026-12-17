@@ -74,21 +74,48 @@ async function copyAvatar(cloud, checked, env, profileId, unique) {
   return uploaded.fileID;
 }
 
+const SIGN_BATCH_SIZE = 50;
+
 function createAvatarReader(cloud, env) {
   // This cache belongs to one request, including concurrent recipe/list rows.
   // Never retain temporary URLs or another account's results across requests.
   const pending = new Map();
+  let queue = [];
+  let scheduled = false;
+  function flush() {
+    scheduled = false;
+    const items = queue;
+    queue = [];
+    for (let index = 0; index < items.length; index += SIGN_BATCH_SIZE) {
+      const batch = items.slice(index, index + SIGN_BATCH_SIZE);
+      Promise.resolve().then(() => cloud.getTempFileURL({
+        fileList: batch.map(item => ({fileID: item.fileID, maxAge: PHOTO_TTL}))
+      })).then(response => {
+        const urls = new Map();
+        for (const file of (response && Array.isArray(response.fileList) ? response.fileList : [])) {
+          if (file && typeof file.fileID === 'string' && (file.status == null || file.status === 0) &&
+            typeof file.tempFileURL === 'string' && /^https:\/\//.test(file.tempFileURL)) {
+            urls.set(file.fileID, file.tempFileURL);
+          }
+        }
+        for (const item of batch) item.resolve(urls.get(item.fileID) || '');
+      }, () => {
+        for (const item of batch) item.resolve('');
+      });
+    }
+  }
   return async record => {
     if (!record || !publicAvatar(record.avatarFileID, env, record._id)) return '';
     const fileID = record.avatarFileID;
-    if (!pending.has(fileID)) pending.set(fileID, (async () => {
-      try {
-        const response = await cloud.getTempFileURL({fileList: [{fileID, maxAge: PHOTO_TTL}]});
-        const file = response && response.fileList && response.fileList[0];
-        return file && file.fileID === fileID && (file.status == null || file.status === 0) &&
-          typeof file.tempFileURL === 'string' && /^https:\/\//.test(file.tempFileURL) ? file.tempFileURL : '';
-      } catch (_) { return ''; }
-    })());
+    if (!pending.has(fileID)) {
+      pending.set(fileID, new Promise(resolve => {
+        queue.push({fileID, resolve});
+        if (!scheduled) {
+          scheduled = true;
+          Promise.resolve().then(flush);
+        }
+      }));
+    }
     return pending.get(fileID);
   };
 }
